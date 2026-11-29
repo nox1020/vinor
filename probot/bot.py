@@ -39,7 +39,7 @@ from telegram import (
     InlineKeyboardMarkup,
     CallbackQuery,
 )
-from telegram.error import TimedOut, NetworkError, Conflict
+from telegram.error import TimedOut, NetworkError, Conflict, InvalidToken
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -54,6 +54,19 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 from apscheduler.triggers.cron import CronTrigger
 import jdatetime
+import threading
+
+from .runtime_guard import (
+    HEARTBEAT_INTERVAL_SEC,
+    LOOP_LAG_LIMIT_SEC,
+    POLLING_WATCH_INTERVAL_SEC,
+    LoopLagWatchdog,
+    configure_rotating_file_logs,
+    polling_task_done_exception,
+    polling_task_has_died,
+    start_or_replace_scheduler,
+    write_heartbeat,
+)
 
 
 def _configure_telegram_poll_log_throttle(interval_sec: float = 90.0):
@@ -494,14 +507,21 @@ except Exception as e:
     sys.exit(1)
 
 application_instance: Application | None = None
-scheduler = AsyncIOScheduler(
-    timezone=TEHRAN_TZ,
-    job_defaults={
-        # اگر برای چند ثانیه/دقیقه event loop شلوغ بود، همان اجرای کران از دست نرود
-        "misfire_grace_time": 300,
-        "coalesce": True,
-    },
-)
+
+
+def _new_scheduler() -> AsyncIOScheduler:
+    return AsyncIOScheduler(
+        timezone=TEHRAN_TZ,
+        job_defaults={
+            # اگر برای چند ثانیه/دقیقه event loop شلوغ بود، همان اجرای کران از دست نرود
+            "misfire_grace_time": 300,
+            "coalesce": True,
+        },
+    )
+
+
+scheduler = _new_scheduler()
+_loop_lag_watchdog: LoopLagWatchdog | None = None
 aux_processes: list[subprocess.Popen] = []
 BOT_LOCK_FILE = os.path.join(_PROJECT_ROOT, ".bot.lock")
 BALE_STATUS_FILE = os.path.join(_PROJECT_ROOT, "bale_status.json")
@@ -4563,13 +4583,69 @@ def clear_stale_job_rows_on_process_start():
         print(f"⚠️ clear_stale_job_rows_on_process_start: {e}")
 
 
+def _pulse_heartbeat(state: str = "ok") -> None:
+    try:
+        write_heartbeat(_PROJECT_ROOT, pid=os.getpid(), state=state)
+    except Exception:
+        pass
+
+
+async def _runtime_pulse():
+    """Heartbeat + restart run_polling if the PTB polling task has died.
+
+    PTB 20 ``run_polling`` uses ``loop.run_forever()``. If the updater's
+    getUpdates task ends (e.g. InvalidToken on a transient 401 from Bale)
+    the process keeps running and holds the flock, so cron/autostart think
+    it is healthy and the bot looks completely stopped.
+    """
+    _pulse_heartbeat("ok")
+    app = application_instance
+    if app is None or _STOP_REQUESTED or not app.running:
+        return
+    updater = app.updater
+    if not polling_task_has_died(updater):
+        return
+    exc = polling_task_done_exception(updater)
+    print(f"⚠️ polling task بله پایان یافت ({exc!r}); تلاش مجدد supervisor...")
+    update_bale_status("retrying", "polling task ended")
+    _pulse_heartbeat("polling-died")
+    try:
+        app.stop_running()
+    except Exception as e:
+        print(f"⚠️ stop_running: {e}")
+
+
+def _on_event_loop_frozen(lag_limit: float) -> None:
+    print(
+        f"❌ event loop بیش از {lag_limit:.0f} ثانیه پاسخ نداد؛ خروج تا supervisor دوباره بالا بیاورد.",
+        flush=True,
+    )
+    _pulse_heartbeat("loop-frozen")
+    # os._exit so the flock fd is closed by the kernel even if asyncio is stuck
+    os._exit(3)
+
+
+def _ensure_loop_lag_watchdog(loop: asyncio.AbstractEventLoop) -> None:
+    global _loop_lag_watchdog
+    if _loop_lag_watchdog is not None:
+        return
+    _loop_lag_watchdog = LoopLagWatchdog(
+        loop, lag_limit=LOOP_LAG_LIMIT_SEC, on_frozen=_on_event_loop_frozen
+    ).start()
+
+
+def _bind_scheduler(loop: asyncio.AbstractEventLoop) -> None:
+    global scheduler
+    scheduler = start_or_replace_scheduler(scheduler, factory=_new_scheduler, loop=loop)
+
+
 async def on_startup(application: Application):
     print("🚀 Application post_init - starting scheduler")
     update_bale_status("connected", "بله متصل شد")
     loop = asyncio.get_running_loop()
-    scheduler.configure(event_loop=loop)
-    if not scheduler.running:
-        scheduler.start()
+    _bind_scheduler(loop)
+    _ensure_loop_lag_watchdog(loop)
+    _pulse_heartbeat("starting")
     
     # تنظیم jobهای شروع خودکار برای همه مقصدها
     try:
@@ -4605,6 +4681,20 @@ async def on_startup(application: Application):
         await asyncio.to_thread(write_divar_payment_check)
     except Exception as e:
         print(f"⚠️ بررسی دسترسی پرداخت دیوار: {e}")
+    try:
+        pulse_every = max(5, int(min(HEARTBEAT_INTERVAL_SEC, POLLING_WATCH_INTERVAL_SEC)))
+        scheduler.add_job(
+            _runtime_pulse,
+            "interval",
+            seconds=pulse_every,
+            id="probot_runtime_pulse",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+        _pulse_heartbeat("ok")
+    except Exception as e:
+        print(f"⚠️ خطا در ثبت heartbeat/watchdog: {e}")
 
 
 WEB_COMMANDS_JOB_ID = "web_commands_inprocess"
@@ -4671,10 +4761,24 @@ def write_divar_payment_check():
 
 
 async def on_shutdown(application: Application):
-    print("🛑 Application shutting down - stopping scheduler")
+    # Only shut the global scheduler down on a real process stop. If we tear
+    # it down on every run_polling retry, in-memory نردبان jobs are lost and
+    # the next on_startup may fail to restart a shut-down AsyncIOScheduler.
+    global _loop_lag_watchdog
     update_bale_status("disconnected", "اتصال بله قطع شد")
-    if scheduler.running:
-        scheduler.shutdown(wait=False)
+    if _STOP_REQUESTED:
+        print("🛑 Application shutting down - stopping scheduler")
+        if scheduler.running:
+            try:
+                scheduler.shutdown(wait=False)
+            except Exception as e:
+                print(f"⚠️ scheduler.shutdown: {e}")
+        if _loop_lag_watchdog is not None:
+            _loop_lag_watchdog.stop()
+            _loop_lag_watchdog = None
+    else:
+        print("🛑 Application shutting down - scheduler برای تلاش مجدد نگه داشته شد")
+        _pulse_heartbeat("retrying")
 
 
 async def bot_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
@@ -4683,6 +4787,16 @@ async def bot_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     if isinstance(err, Conflict):
         print(f"⚠️ Conflict در getUpdates بله: {err}")
         update_bale_status("conflict", str(err))
+        return
+    if isinstance(err, InvalidToken):
+        print("⚠️ InvalidToken از API بله (ممکن است موقتی باشد)؛ supervisor دوباره تلاش می‌کند.")
+        update_bale_status("retrying", "invalid token")
+        app = application_instance
+        if app is not None and app.running and not _STOP_REQUESTED:
+            try:
+                app.stop_running()
+            except Exception:
+                pass
         return
     if isinstance(err, (NetworkError, TimedOut)):
         print(f"⚠️ خطای شبکه بله: {err}")
@@ -4708,6 +4822,11 @@ def run_bot_once():
     )
 
 
+def _supervisor_wait(seconds: float) -> None:
+    """قابل قطع با SIGTERM؛ برخلاف time.sleep تا پایان تأخیر بلوکه نمی‌ماند."""
+    _STOP_EVENT.wait(seconds)
+
+
 def main():
     """
     Supervisor برای ربات بله:
@@ -4727,22 +4846,31 @@ def main():
             if _STOP_REQUESTED:
                 return
             print("⚠️ run_polling پایان یافت. تلاش مجدد...")
-            time.sleep(2)
+            _pulse_heartbeat("retrying")
+            _supervisor_wait(2)
             retry_delay = 5
         except KeyboardInterrupt:
             raise
+        except InvalidToken as e:
+            # PTB normally kills only the polling task (see runtime pulse);
+            # initialize()/bootstrap can still raise this.
+            update_bale_status("retrying", "invalid token")
+            print(f"\n⚠️ InvalidToken از API بله (ممکن است موقتی باشد): {e}")
+            print(f"⏳ تلاش مجدد بعد از {retry_delay} ثانیه...")
+            _supervisor_wait(retry_delay)
+            retry_delay = min(retry_delay * 2, max_retry_delay)
         except Conflict as e:
             retry_delay = max(retry_delay, 15)
             update_bale_status("conflict", str(e))
             print(f"\n⚠️ Conflict: نمونه دیگری از bot در حال polling است: {e}")
             print(f"⏳ تلاش مجدد بعد از {retry_delay} ثانیه...")
-            time.sleep(retry_delay)
+            _supervisor_wait(retry_delay)
             retry_delay = min(retry_delay * 2, max_retry_delay)
         except (NetworkError, TimedOut) as e:
             update_bale_status("retrying", str(e))
             print(f"\n⚠️ قطعی ارتباط با بله: {e}")
             print(f"⏳ تلاش مجدد بعد از {retry_delay} ثانیه...")
-            time.sleep(retry_delay)
+            _supervisor_wait(retry_delay)
             retry_delay = min(retry_delay * 2, max_retry_delay)
         except Exception as e:
             err_text = str(e).lower()
@@ -4750,7 +4878,7 @@ def main():
                 update_bale_status("retrying", str(e))
                 print(f"\n⚠️ خطای شبکه در اتصال به بله: {e}")
                 print(f"⏳ تلاش مجدد بعد از {retry_delay} ثانیه...")
-                time.sleep(retry_delay)
+                _supervisor_wait(retry_delay)
                 retry_delay = min(retry_delay * 2, max_retry_delay)
                 continue
 
@@ -4759,7 +4887,7 @@ def main():
                 update_bale_status("conflict", str(e))
                 print(f"\n⚠️ Conflict در اتصال بله: {e}")
                 print(f"⏳ تلاش مجدد بعد از {retry_delay} ثانیه...")
-                time.sleep(retry_delay)
+                _supervisor_wait(retry_delay)
                 retry_delay = min(retry_delay * 2, max_retry_delay)
                 continue
 
@@ -4768,24 +4896,55 @@ def main():
             traceback.print_exc()
             update_bale_status("error", str(e))
             print(f"⏳ تلاش مجدد بعد از {retry_delay} ثانیه...")
-            time.sleep(retry_delay)
+            _supervisor_wait(retry_delay)
             retry_delay = min(retry_delay * 2, max_retry_delay)
 
 
 _STOP_REQUESTED = False
+_STOP_EVENT = threading.Event()
+
+
+def _request_stop() -> None:
+    """SIGTERM/SIGINT: خروج تمیز بدون SystemExit داخل signal handler."""
+    global _STOP_REQUESTED
+    _STOP_REQUESTED = True
+    _STOP_EVENT.set()
+    app = application_instance
+    if app is None:
+        return
+    try:
+        loop = asyncio.get_event_loop()
+        if loop.is_running():
+            loop.call_soon_threadsafe(app.stop_running)
+            return
+    except Exception:
+        pass
+    try:
+        if app.running:
+            app.stop_running()
+    except Exception:
+        pass
 
 
 def serve():
     """نقطهٔ ورود پروسهٔ ربات (از probot.run صدا زده می‌شود)."""
     import signal
 
-    def _on_term(signum, frame):
-        global _STOP_REQUESTED
-        _STOP_REQUESTED = True
-        raise SystemExit(0)
+    secrets = []
+    tok = getattr(Datas, "token", None)
+    if tok:
+        secrets.append(str(tok))
+    try:
+        configure_rotating_file_logs(
+            os.path.join(_PROJECT_ROOT, "logs"),
+            secrets=secrets,
+        )
+    except Exception as e:
+        print(f"⚠️ راه‌اندازی لاگ چرخشی: {e}")
 
     try:
-        signal.signal(signal.SIGTERM, _on_term)
+        signal.signal(signal.SIGTERM, lambda signum, frame: _request_stop())
+        signal.signal(signal.SIGINT, lambda signum, frame: _request_stop())
     except Exception:
         pass
 

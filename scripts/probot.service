@@ -1,0 +1,28 @@
+# Optional systemd unit for 1probot (Bale polling process).
+# On the current vinor.ir host (cPanel + LiteSpeed) prefer the cPanel cron:
+#   */5 * * * * /bin/bash /home/vinorir/public_html/vinor/scripts/probot_cron.sh >/dev/null 2>&1
+# Use this unit only on a VPS/root host, after adjusting User/paths.
+#
+#   sudo cp scripts/probot.service /etc/systemd/system/probot.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now probot.service
+
+[Unit]
+Description=Vinor 1probot (Bale polling)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vinorir
+WorkingDirectory=/home/vinorir/public_html/vinor
+Environment=INSTANCE_PATH=/home/vinorir/public_html/vinor/instance
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/vinorir/virtualenv/vinor/3.11/bin/python -m probot.run foreground
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target
