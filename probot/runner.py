@@ -19,6 +19,12 @@ import sys
 import time
 
 from .paths import REPO_ROOT, data_dir, data_path, is_configured, seed_data_config
+from .runtime_guard import (
+    HEARTBEAT_STALE_SEC,
+    heartbeat_timestamp,
+    is_heartbeat_stale,
+    read_heartbeat,
+)
 
 try:
     import fcntl  # type: ignore
@@ -120,9 +126,37 @@ def _child_env() -> dict:
 def _rotate(path: str) -> None:
     try:
         if os.path.getsize(path) > MAX_LOG_BYTES:
-            os.replace(path, path + ".1")
+            bak1 = path + ".1"
+            bak2 = path + ".2"
+            if os.path.exists(bak1):
+                os.replace(bak1, bak2)
+            os.replace(path, bak1)
     except OSError:
         pass
+
+
+def _pid_mtime() -> float | None:
+    try:
+        return os.path.getmtime(_pid_path())
+    except OSError:
+        return None
+
+
+def heartbeat_is_stale(*, now: float | None = None, stale_after: float = HEARTBEAT_STALE_SEC) -> bool:
+    """True if the running process has stopped pulsing (frozen loop / dead polling)."""
+    return is_heartbeat_stale(
+        now=time.time() if now is None else now,
+        heartbeat_ts=heartbeat_timestamp(data_dir()),
+        pid_file_mtime=_pid_mtime(),
+        stale_after=stale_after,
+    )
+
+
+def needs_restart() -> bool:
+    """True when no process holds the lock, or the process is alive but unresponsive."""
+    if not is_running():
+        return True
+    return heartbeat_is_stale()
 
 
 def spawn_detached() -> int | None:
@@ -155,8 +189,21 @@ def ensure() -> int:
         print("probot: تنظیم نشده (توکن/ادمین)؛ کاری انجام نشد.")
         return 0
     if is_running():
-        print("probot: در حال اجراست.")
-        return 0
+        if not heartbeat_is_stale():
+            print("probot: در حال اجراست.")
+            return 0
+        print(
+            "probot: پروسه زنده است ولی heartbeat کهنه است "
+            f"(بیش از {int(HEARTBEAT_STALE_SEC)} ثانیه)؛ راه‌اندازی مجدد..."
+        )
+        stop()
+        for _ in range(20):
+            if not is_running():
+                break
+            time.sleep(0.3)
+        if is_running():
+            print("probot: نتوانست پروسهٔ متوقف‌شده را آزاد کند.", file=sys.stderr)
+            return 1
     pid = spawn_detached()
     if pid:
         print(f"probot: اجرا شد (pid={pid}).")
@@ -207,7 +254,22 @@ def stop() -> int:
 
 def status() -> int:
     running = is_running()
-    info = {"configured": is_configured(), "running": running, "pid": _read_pid() if running else None}
+    stale = heartbeat_is_stale() if running else False
+    hb = read_heartbeat(data_dir()) if running else None
+    hb_age = None
+    if running:
+        ts = heartbeat_timestamp(data_dir())
+        if ts is not None:
+            hb_age = round(time.time() - ts, 1)
+    info = {
+        "configured": is_configured(),
+        "running": running,
+        "healthy": bool(running and not stale),
+        "heartbeat_stale": stale,
+        "heartbeat_age_sec": hb_age,
+        "heartbeat_state": (hb or {}).get("state") if isinstance(hb, dict) else None,
+        "pid": _read_pid() if running else None,
+    }
     try:
         with open(data_path("bale_status.json"), "r", encoding="utf-8") as f:
             st = json.load(f)
@@ -275,8 +337,19 @@ def maybe_autostart() -> None:
                 return
         except OSError:
             pass
-        if not is_configured() or is_running():
+        if not is_configured():
             return
+        if is_running():
+            if not heartbeat_is_stale():
+                return
+            # پروسه قفل را نگه داشته ولی دیگر heartbeat نمی‌نویسد (لوپ فریز / polling مرده)
+            stop()
+            for _ in range(20):
+                if not is_running():
+                    break
+                time.sleep(0.3)
+            if is_running():
+                return
         with open(stamp, "w", encoding="utf-8") as f:
             f.write(str(int(time.time())))
         spawn_detached()

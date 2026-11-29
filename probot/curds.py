@@ -18,9 +18,16 @@ class curdCommands:
     def _get_connection(self):
         """ایجاد و بازگرداندن اتصال به دیتابیس SQLite"""
         try:
-            conn = sqlite3.connect(self.db_path)
+            conn = sqlite3.connect(self.db_path, timeout=30)
             # فعال کردن foreign keys
             conn.execute("PRAGMA foreign_keys = ON")
+            # WAL: پنل وب و پروسهٔ ربات همزمان به bot.db می‌نویسند؛ بدون آن
+            # «database is locked» می‌تواند هندلر را روی event loop نگه دارد.
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA busy_timeout=30000")
+            except sqlite3.Error:
+                pass
             return conn
         except sqlite3.Error as e:
             print(f"خطا در اتصال به دیتابیس: {e}")
@@ -1352,7 +1359,11 @@ class CreateDB:
         """ایجاد فایل دیتابیس SQLite (اگر وجود نداشته باشد)"""
         try:
             # SQLite خودکار فایل را ایجاد می‌کند
-            conn = sqlite3.connect(self.db_path)
+            conn = sqlite3.connect(self.db_path, timeout=30)
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+            except sqlite3.Error:
+                pass
             conn.close()
             print(f"Database file created/verified: {self.db_path}")
         except Exception as e:

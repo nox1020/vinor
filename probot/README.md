@@ -75,6 +75,14 @@ python -m probot.run status     # JSON: configured / running / bale_state
 
    cron متغیرهای env اپ پایتون cPanel را ندارد. اگر از cron استفاده می‌کنید، توکن و ادمین را در `instance/probot/configs.json` بگذارید.
 
+   **حتماً cron را نصب کنید.** بدون آن، اگر ربات در زمانی که کسی به سایت سر نزند بمیرد یا فریز شود، تا درخواست وب بعدی بالا نمی‌آید. از وقتی heartbeat اضافه شده، `ensure` فقط زنده بودن پروسه را چک نمی‌کند: اگر پروسه قفل را نگه داشته باشد ولی بیش از ۳ دقیقه heartbeat ننوشته باشد (event loop فریز یا task مربوط به getUpdates مرده)، آن را می‌کشد و دوباره اجرا می‌کند. `maybe_autostart` وب هم همین کار را می‌کند.
+
+وضعیت دقیق‌تر با `python -m probot.run status` به‌صورت JSON است (`healthy`، `heartbeat_stale`، `heartbeat_age_sec`). لاگ چرخشی جدا در `instance/probot/logs/probot.log` نوشته می‌شود (توکن در لاگ‌ها ستاره می‌شود). stdout/stderr مثل قبل در `logs/bot_run_out.txt` و `logs/bot_run_err.txt` است.
+
+### systemd (اختیاری، اگر سرور VPS باشد نه فقط cPanel)
+
+واحد نمونه در `scripts/probot.service` است. روی این هاست (cPanel + LiteSpeed) از همان cron بالا استفاده کنید، نه systemd، مگر دسترسی root و واحدهای کاربر داشته باشید.
+
 ## راه‌اندازی روی سرور (یک بار)
 
 1. پیش‌فرض بسته‌شده کافی است تا ربات بالا بیاید. در صورت نیاز همچنان می‌توانید:
