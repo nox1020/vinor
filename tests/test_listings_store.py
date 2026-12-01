@@ -36,6 +36,8 @@ def test_create_publish_unpublish_republish_and_edit(home):
             "city": "کرج",
             "price_total": 2_000_000,
             "images": ["a.jpg"],
+            "deed_type": "other",
+            "deed_type_source": "explicit",
         },
         owner="09120000000",
     )

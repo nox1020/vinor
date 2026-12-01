@@ -122,6 +122,9 @@ PUBLIC_LISTING_FIELDS = (
     "description",
     "features",
     "docs_status",
+    "deed_type",
+    "deed_type_label",
+    "deed_share_pct",
     "latitude",
     "longitude",
     "land_area",
@@ -197,6 +200,10 @@ def public_listing_view(land: Any, *, cover: tuple[str, str, str] | None = None)
     """Allow-listed listing card. Drops owner phones, contact numbers, and private extras."""
     if not isinstance(land, dict):
         return {}
+    from app.listings.deed import ensure_deed_fields, public_deed_payload
+
+    land = ensure_deed_fields(dict(land))
+    land.update(public_deed_payload(land))
     out: dict[str, Any] = {}
     for key in PUBLIC_LISTING_FIELDS:
         if key not in land:

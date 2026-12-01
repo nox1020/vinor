@@ -20,6 +20,11 @@ def _published(code="4", owner="09120000000", **extra):
         "is_express": True,
         "public": True,
         "owner_home": False,
+        "images": ["a.jpg"],
+        "deed_type": "other",
+        "deed_type_source": "explicit",
+        "express_documents": ["deed.pdf"],
+        "deed_docs_review": "approved",
         "extras": {
             "published_for_sale": True,
             "listed_by_owner": True,
@@ -109,6 +114,11 @@ def _private(code="4", owner="09120000000", **extra):
         "public": False,
         "owner_home": True,
         "price_total": 1_000_000,
+        "images": ["a.jpg"],
+        "deed_type": "other",
+        "deed_type_source": "explicit",
+        "express_documents": ["deed.pdf"],
+        "deed_docs_review": "approved",
         "extras": {
             "published_for_sale": False,
             "listed_by_owner": True,
@@ -185,6 +195,7 @@ def test_stop_regular_express_listing_and_publish_again(tmp_path, monkeypatch):
     ad = {"code": "9", "owner": "09120000000", "is_express": True,
           "ad_type": "express", "status": "approved", "price_total": 1000000,
           "payment_method": "توافقی", "images": ["photo.jpg"],
+          "deed_type": "other", "deed_type_source": "explicit",
           "extras": {"listed_by_special": True, "express_commission_pct": 2}}
     rec, err, changed = apply_owner_unpublish([ad], "09120000000", "9")
     assert err is None and changed is True

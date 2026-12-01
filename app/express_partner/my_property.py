@@ -517,6 +517,21 @@ SPEC_SCHEMA: Dict[str, List[Dict[str, Any]]] = {
 }
 
 
+def __deed_types():
+    from app.listings.deed import deed_options
+    return deed_options()
+
+
+def _property_with_deed(prop):
+    from app.listings.deed import ensure_deed_fields, deed_choice_for_form, public_deed_payload
+    if not isinstance(prop, dict):
+        return {}
+    row = ensure_deed_fields(dict(prop))
+    row.update(public_deed_payload(row))
+    row["deed_type_choice"] = deed_choice_for_form(row)
+    return row
+
+
 def form_meta(
     me_phone: str,
     *,
@@ -557,5 +572,6 @@ def form_meta(
         "cat_kind": CAT_KIND,
         "size_labels": SIZE_LABELS,
         "spec_schema": SPEC_SCHEMA,
-        "property": payload.get("property") or {},
+        "deed_types": __deed_types(),
+        "property": _property_with_deed(payload.get("property") or {}),
     })

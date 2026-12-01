@@ -53,7 +53,7 @@ def _publish(phone=OWNER):
         {"phone": MARKETER, "name": "بازاریاب", "status": "approved", "total_income": 0},
         {"phone": OTHER, "name": "دیگری", "status": "approved", "total_income": 0},
     ])
-    created = create_listing({"title": "ملک فروشی", "city": "کرج", "price_total": 2_000_000_000}, owner=phone)
+    created = create_listing({"title": "ملک فروشی", "city": "کرج", "price_total": 2_000_000_000, "images": ["a.jpg"], "deed_type": "other", "deed_type_source": "explicit", "express_documents": ["deed.pdf"], "deed_docs_review": "approved"}, owner=phone)
     code = str(created["code"])
     funded = list(load_express_commissions() or [])
     funded.append({

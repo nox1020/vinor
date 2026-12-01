@@ -2,6 +2,7 @@
 {% if fq is not defined %}{% set fq = request.args.get('q', '') %}{% endif %}
 {% if ftag is not defined %}{% set ftag = (request.args.get('tag', '') or '')|lower %}{% endif %}
 {% if fcat is not defined %}{% set fcat = request.args.get('cat', '') %}{% endif %}
+{% if fdeed is not defined %}{% set fdeed = (request.args.get('deed', '') or '')|lower %}{% endif %}
 {% if selected_cities is not defined %}
   {% set _city_raw = request.args.get('city') if 'city' in request.args else '' %}
   {% set selected_cities = _city_raw.split(',') if _city_raw else [] %}
@@ -13,8 +14,8 @@
   {% set city_url = selected_city if ('city' in request.args or selected_cities|default([])) else none %}
 {% endif %}
 
-{% macro opt_href(tag=none, cat=none) -%}
-{{ url_for('express_partner.home', q=fq or none, city=city_url, tag=tag, cat=cat) }}
+{% macro opt_href(tag=none, cat=none, deed=none) -%}
+{{ url_for('express_partner.home', q=fq or none, city=city_url, tag=tag, cat=cat, deed=deed) }}
 {%- endmacro %}
 
 {% macro filter_chip(label, href, active) %}
@@ -34,24 +35,34 @@
 <section>
   <p class="mb-2 text-xs font-medium text-gray-500 dark:text-gray-400">ویژگی</p>
   <div class="flex flex-wrap gap-1.5">
-    {{ filter_chip('همه', opt_href(tag=none, cat=fcat or none), not ftag) }}
-    {{ filter_chip('استخر', opt_href(tag='pool', cat=fcat or none), ftag == 'pool') }}
-    {{ filter_chip('جنگل', opt_href(tag='forest', cat=fcat or none), ftag == 'forest') }}
-    {{ filter_chip('شهرک', opt_href(tag='town', cat=fcat or none), ftag == 'town') }}
-    {{ filter_chip('فوری', opt_href(tag='urgent', cat=fcat or none), ftag == 'urgent') }}
-    {{ filter_chip('سند', opt_href(tag='deed', cat=fcat or none), ftag == 'deed') }}
-    {{ filter_chip('اقساط', opt_href(tag='installment', cat=fcat or none), ftag == 'installment') }}
+    {{ filter_chip('همه', opt_href(tag=none, cat=fcat or none, deed=fdeed or none), not ftag) }}
+    {{ filter_chip('استخر', opt_href(tag='pool', cat=fcat or none, deed=fdeed or none), ftag == 'pool') }}
+    {{ filter_chip('جنگل', opt_href(tag='forest', cat=fcat or none, deed=fdeed or none), ftag == 'forest') }}
+    {{ filter_chip('شهرک', opt_href(tag='town', cat=fcat or none, deed=fdeed or none), ftag == 'town') }}
+    {{ filter_chip('فوری', opt_href(tag='urgent', cat=fcat or none, deed=fdeed or none), ftag == 'urgent') }}
+    {{ filter_chip('اقساط', opt_href(tag='installment', cat=fcat or none, deed=fdeed or none), ftag == 'installment') }}
+  </div>
+</section>
+
+<section class="mt-4">
+  <p class="mb-2 text-xs font-medium text-gray-500 dark:text-gray-400">نوع سند</p>
+  <div class="flex flex-wrap gap-1.5">
+    {{ filter_chip('همه', opt_href(tag=ftag or none, cat=fcat or none, deed=none), not fdeed) }}
+    {{ filter_chip('تک‌برگ', opt_href(tag=ftag or none, cat=fcat or none, deed='single_deed'), fdeed == 'single_deed') }}
+    {{ filter_chip('قولنامه‌ای', opt_href(tag=ftag or none, cat=fcat or none, deed='qolnameh'), fdeed == 'qolnameh') }}
+    {{ filter_chip('مشاع', opt_href(tag=ftag or none, cat=fcat or none, deed='mosha'), fdeed == 'mosha') }}
+    {{ filter_chip('سایر', opt_href(tag=ftag or none, cat=fcat or none, deed='other'), fdeed == 'other') }}
   </div>
 </section>
 
 <section class="mt-4">
   <p class="mb-2 text-xs font-medium text-gray-500 dark:text-gray-400">نوع ملک</p>
   <div class="flex flex-wrap gap-1.5">
-    {{ filter_chip('همه', opt_href(tag=ftag or none, cat=none), not fcat) }}
-    {{ filter_chip('زمین/باغ', opt_href(tag=ftag or none, cat='land_garden'), fcat == 'land_garden') }}
-    {{ filter_chip('ویلا', opt_href(tag=ftag or none, cat='ویلا'), fcat == 'ویلا') }}
-    {{ filter_chip('آپارتمان', opt_href(tag=ftag or none, cat='آپارتمان'), fcat == 'آپارتمان') }}
-    {{ filter_chip('تجاری', opt_href(tag=ftag or none, cat='تجاری'), fcat == 'تجاری') }}
+    {{ filter_chip('همه', opt_href(tag=ftag or none, cat=none, deed=fdeed or none), not fcat) }}
+    {{ filter_chip('زمین/باغ', opt_href(tag=ftag or none, cat='land_garden', deed=fdeed or none), fcat == 'land_garden') }}
+    {{ filter_chip('ویلا', opt_href(tag=ftag or none, cat='ویلا', deed=fdeed or none), fcat == 'ویلا') }}
+    {{ filter_chip('آپارتمان', opt_href(tag=ftag or none, cat='آپارتمان', deed=fdeed or none), fcat == 'آپارتمان') }}
+    {{ filter_chip('تجاری', opt_href(tag=ftag or none, cat='تجاری', deed=fdeed or none), fcat == 'تجاری') }}
   </div>
 </section>
 

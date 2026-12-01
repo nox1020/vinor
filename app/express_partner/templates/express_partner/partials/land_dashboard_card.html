@@ -64,6 +64,7 @@
         <div class="grid h-full place-items-center text-[12px] font-semibold tracking-wide text-neutral-500">- V -</div>
         {% endif %}
       </div>
+      <span class="pointer-events-none absolute top-2 end-2 z-10">{% include 'express_partner/partials/deed_type_badge.html' %}</span>
       {% if has_video or photo_count > 0 %}
       <span class="pointer-events-none absolute top-2 start-2 inline-flex items-center gap-0.5 rounded-md bg-black/60 px-1.5 py-0.5 text-[11px] font-medium text-white">
         {% if has_video %}

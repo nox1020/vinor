@@ -340,6 +340,9 @@
       <!-- عنوان و اطلاعات اصلی (دسکتاپ همکار) -->
       <div class="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-lg p-4">
         <h2 class="text-lg font-semibold text-gray-900 dark:text-white mb-3">{{ land.title or '—' }}</h2>
+        {% if listing_deed_label(land) %}
+        <div class="mb-3">{% include 'express_partner/partials/deed_type_badge.html' %}</div>
+        {% endif %}
         <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm text-gray-600 dark:text-gray-400">
           {% if land.location or land.city %}
           <span class="flex items-center gap-1.5">

@@ -560,6 +560,7 @@
         action="{{ listing_action }}"
         id="expressForm" class="space-y-3 px-3 sm:px-4" novalidate
         data-is-edit="{{ '1' if is_edit else '0' }}"
+        data-require-publish="{{ '1' if not listing_hide_payment|default(false) else '0' }}"
         data-upload-url="{{ upload_img_url }}"
         data-upload-video-url="{{ upload_vid_url }}"
         data-upload-document-url="{{ upload_doc_url }}"
@@ -698,6 +699,36 @@
 
       <div class="px-4 pb-3 border-t border-gray-100 dark:border-gray-800">
         {% include 'admin/partials/_express_category_specs.html' %}
+      </div>
+
+      <div class="dv-row" data-deed-section>
+        <label class="dv-label" for="deed_type">نوع سند <span class="text-red-500">*</span></label>
+        <div class="dv-field">
+          <select name="deed_type" id="deed_type" class="dv-inp" {% if not listing_hide_payment|default(false) %}required{% endif %}>
+            <option value="">انتخاب نوع سند</option>
+            <option value="single_deed" {% if fld('deed_type','') == 'single_deed' %}selected{% endif %}>تک‌برگ</option>
+            <option value="qolnameh" {% if fld('deed_type','') == 'qolnameh' %}selected{% endif %}>قولنامه‌ای</option>
+            <option value="mosha" {% if fld('deed_type','') == 'mosha' %}selected{% endif %}>مشاع</option>
+            <option value="other" {% if fld('deed_type','') == 'other' %}selected{% endif %}>سایر</option>
+          </select>
+          <p class="dv-hint">در انتشار آگهی انتخاب نوع سند الزامی است.</p>
+        </div>
+      </div>
+      <div class="dv-row hidden" id="deedShareRow">
+        <label class="dv-label" for="deed_share_pct">درصد سهم مشاع <span class="text-red-500">*</span></label>
+        <div class="dv-field">
+          <input type="text" name="deed_share_pct" id="deed_share_pct" class="dv-inp" inputmode="decimal" dir="ltr"
+                 value="{{ fld('deed_share_pct', '') }}" placeholder="مثلاً ۲۵">
+          <p class="dv-hint">بیشتر از صفر و حداکثر ۱۰۰</p>
+        </div>
+      </div>
+      <div class="dv-row hidden" id="deedTrackingRow">
+        <label class="dv-label" for="deed_tracking_code">کد رهگیری</label>
+        <div class="dv-field">
+          <input type="text" name="deed_tracking_code" id="deed_tracking_code" class="dv-inp" dir="ltr"
+                 value="{{ fld('deed_tracking_code', '') }}" placeholder="اگر قولنامه کد رهگیری دارد">
+          <p class="dv-hint">اختیاری — اگر دارند وارد کنند</p>
+        </div>
       </div>
 
       <div class="dv-row">
@@ -900,4 +931,4 @@
   </button>
 </div>
 
-<script src="{{ url_for('static', filename='admin/add-express-listing.js') }}?v=9"></script>
+<script src="{{ url_for('static', filename='admin/add-express-listing.js') }}?v=10"></script>

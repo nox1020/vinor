@@ -26,7 +26,7 @@ def _publish(phone="09120000000", **fields):
     from app.listings.service import create_listing, publish_listing
 
     created = create_listing(
-        {"title": "زمین هفته اول", "city": "کرج", "price_total": 2_000_000, **fields},
+        {"title": "زمین هفته اول", "city": "کرج", "price_total": 2_000_000, "images": ["a.jpg"], "deed_type": "other", "deed_type_source": "explicit", **fields},
         owner=phone,
     )
     code = str(created["code"])
@@ -181,7 +181,7 @@ def test_quiet_sms_fires_once_per_publish_cycle(home):
     from app.listings.service import get_listing, publish_listing, unpublish_listing
     from app.utils.storage import save_express_partner_views, save_express_visit_requests
 
-    land = _publish(images=[])
+    land = _publish()
     code = str(land["code"])
     now = utcnow()
     old_cycle = iso_z(now - timedelta(hours=73))

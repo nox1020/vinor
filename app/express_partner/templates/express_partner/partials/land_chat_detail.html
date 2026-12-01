@@ -462,6 +462,9 @@
       {% if land.delivery or land.delivery_days or land.handover %}
       <div class="vn-lcd__row"><span class="vn-lcd__row-k">تحویل</span><span class="vn-lcd__row-v">{{ land.delivery or land.handover or (land.delivery_days|string ~ ' روز کاری') }}</span></div>
       {% endif %}
+      {% if listing_deed_label(land) %}
+      <div class="vn-lcd__row"><span class="vn-lcd__row-k">نوع سند</span><span class="vn-lcd__row-v">{{ listing_deed_label(land) }}</span></div>
+      {% endif %}
       {% if land.docs_status %}
       <div class="vn-lcd__row"><span class="vn-lcd__row-k">وضعیت سند</span><span class="vn-lcd__row-v">{{ land.docs_status }}</span></div>
       {% endif %}

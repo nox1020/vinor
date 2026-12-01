@@ -26,6 +26,9 @@
     <h1 class="text-[15px] font-bold leading-snug mb-2{% if is_approved %} ld-partner-copy cursor-pointer{% endif %}"
         style="color: var(--ld-text)"
         {% if is_approved %}data-land-copy="title" title="برای کپی عنوان ضربه بزنید"{% endif %}>{{ land.title or 'فایل' }}</h1>
+    {% if listing_deed_label(land) %}
+    <div class="mb-2">{% include 'express_partner/partials/deed_type_badge.html' %}</div>
+    {% endif %}
 
     {% if loc_line or land.code %}
     <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs ld-muted mb-3">

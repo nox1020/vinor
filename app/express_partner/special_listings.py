@@ -290,6 +290,10 @@ _LISTING_UPDATE_FIELDS = (
     "video",
     "latitude",
     "longitude",
+    "deed_type",
+    "deed_type_source",
+    "deed_share_pct",
+    "deed_tracking_code",
 )
 
 
@@ -611,6 +615,10 @@ SPECIAL_LISTING_ERRORS: Dict[str, str] = {
         "بازاریاب وینور برای این ملک بازدید ثبت کرده است؛ پورسانت یا قیمتی که پورسانت را کم کند "
         "دیگر قابل کاهش نیست. برای تغییر با پشتیبانی وینور تماس بگیرید."
     ),
+    "deed_type_required": "نوع سند را انتخاب کنید.",
+    "deed_share_required": "برای سند مشاع، درصد سهم را وارد کنید.",
+    "deed_share_invalid": "درصد سهم مشاع باید بیشتر از صفر و حداکثر ۱۰۰ باشد.",
+    "photos_required": "برای انتشار، حداقل یک عکس از ملک لازم است.",
 }
 
 
@@ -843,6 +851,9 @@ def create_special_listing_from_express_form(
         rec["longitude"] = longitude
 
     apply_category_specs_from_form(rec, form)
+    from app.listings.deed import apply_deed_from_form, validate_for_public_publish
+
+    apply_deed_from_form(rec, form, explicit=bool((form.get("deed_type") or "").strip()))
 
     submitted = (form.get("code") or "").strip().translate(_FA_AR_DIGITS)
     wants_update = _flag_on(form.get("update_existing"))
@@ -864,6 +875,17 @@ def create_special_listing_from_express_form(
                     )
                     if guard_err:
                         return None, guard_err
+                    from app.listings.deed import validate_for_public_publish
+                    from app.listings.service import is_published_for_sale as _is_pub
+                    if (not owner_home) or _is_pub(target):
+                        merged_images = rec.get("images") or target.get("images")
+                        probe = dict(target)
+                        probe.update({k: rec[k] for k in rec if k.startswith("deed_") or k == "images"})
+                        pub_err = validate_for_public_publish(
+                            probe, images=merged_images, require_explicit=True
+                        )
+                        if pub_err:
+                            return None, pub_err
                     if not commission_given and isinstance(rec.get("extras"), dict):
                         # فرم ملک من بدون درصد پورسانت: پورسانت اعلام‌شدهٔ قبلی دست نمی‌خورد.
                         rec["extras"].pop("express_commission_pct", None)
@@ -904,6 +926,10 @@ def create_special_listing_from_express_form(
                             )
                         raise
                     return target, None
+            if not owner_home:
+                pub_err = validate_for_public_publish(rec, images=images, require_explicit=True)
+                if pub_err:
+                    return None, pub_err
             new_code = _next_numeric_code(lands)
             for file in pending_docs:
                 doc_filename = _save_express_document(file, new_code)
@@ -1045,6 +1071,12 @@ def apply_owner_publish(
         return None, "not_found", False
     if all(is_published_for_sale(item) for item in owned):
         return owned[0], "already_published", False
+    from app.listings.deed import ensure_deed_fields, validate_for_public_publish
+    for target in owned:
+        ensure_deed_fields(target)
+        pub_err = validate_for_public_publish(target, require_explicit=True)
+        if pub_err:
+            return None, pub_err, False
     for target in owned:
         price = 0
         try:

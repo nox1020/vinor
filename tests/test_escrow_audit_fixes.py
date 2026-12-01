@@ -52,6 +52,11 @@ def _published_archived(**overrides):
         "is_express": True,
         "source": "my_property_published",
         "price_total": 1_000_000,
+        "images": ["a.jpg"],
+        "deed_type": "other",
+        "deed_type_source": "explicit",
+        "express_documents": ["deed.pdf"],
+        "deed_docs_review": "approved",
         "archived": True,
         "is_archived": True,
         "archived_at": "2026-01-01T00:00:00Z",
@@ -180,6 +185,11 @@ def test_locked_credit_survives_deal_start(app, monkeypatch):
             "owner": OWNER,
             "title": "فایل",
             "price_total": 1_000_000,
+            "images": ["a.jpg"],
+            "deed_type": "other",
+            "deed_type_source": "explicit",
+            "express_documents": ["deed.pdf"],
+            "deed_docs_review": "approved",
             "extras": {"express_commission_amount": 20_000},
         }])
         save_express_assignments([{

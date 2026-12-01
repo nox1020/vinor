@@ -1065,6 +1065,18 @@
 
   syncMapStatus();
 
+  const deedTypeEl = $('#deed_type', form);
+  const deedShareRow = $('#deedShareRow');
+  const deedTrackingRow = $('#deedTrackingRow');
+  const requirePublish = form.dataset.requirePublish === '1';
+  function syncDeedRows() {
+    const v = (deedTypeEl?.value || '').trim();
+    deedShareRow?.classList.toggle('hidden', v !== 'mosha');
+    deedTrackingRow?.classList.toggle('hidden', v !== 'qolnameh');
+  }
+  deedTypeEl?.addEventListener('change', syncDeedRows);
+  syncDeedRows();
+
   // Submit
   form.addEventListener('submit', (e) => {
     if (isSubmitting) {
@@ -1103,10 +1115,39 @@
       alert('عنوان باید حداقل ۱۰ کاراکتر باشد.');
       return;
     }
-    if (!paymentMethod) {
+    if (requirePublish && !paymentMethod) {
       e.preventDefault();
       alert('نحوه پرداخت را انتخاب کنید.');
       return;
+    }
+    if (requirePublish) {
+      const deedType = (deedTypeEl?.value || '').trim();
+      if (!deedType) {
+        e.preventDefault();
+        alert('نوع سند را انتخاب کنید.');
+        return;
+      }
+      if (deedType === 'mosha') {
+        const shareRaw = ($('#deed_share_pct', form)?.value || '').trim().replace('%', '').replace('٪', '').replace(',', '.');
+        const share = parseFloat(shareRaw);
+        if (!shareRaw || isNaN(share)) {
+          e.preventDefault();
+          alert('برای سند مشاع، درصد سهم را وارد کنید.');
+          return;
+        }
+        if (share <= 0 || share > 100) {
+          e.preventDefault();
+          alert('درصد سهم مشاع باید بیشتر از صفر و حداکثر ۱۰۰ باشد.');
+          return;
+        }
+      }
+      const hiddenImgs = $$('#uploadedImagesFields input[name="images"]', form).filter((inp) => inp.value.trim());
+      const doneImgs = imageItems.filter((it) => it.status === 'done' && it.path);
+      if (hiddenImgs.length + doneImgs.length < 1) {
+        e.preventDefault();
+        alert('برای انتشار، حداقل یک عکس از ملک لازم است.');
+        return;
+      }
     }
     if (contactEl && (!contact || parseDigits(contact).length < 10)) {
       e.preventDefault();

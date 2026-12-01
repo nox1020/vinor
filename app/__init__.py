@@ -175,6 +175,11 @@ def _register_jinja_filters(app: Flask) -> None:
             except Exception:
                 return ''
 
+    from app.filters import listing_deed_label, listing_deed_review_label
+    app.add_template_filter(listing_deed_label, "deed_label")
+    app.add_template_global(listing_deed_label, "listing_deed_label")
+    app.add_template_global(listing_deed_review_label, "listing_deed_review_label")
+
 
 def _register_land_spec_globals(app: Flask) -> None:
     from .land_category_specs import (

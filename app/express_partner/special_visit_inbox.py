@@ -1009,6 +1009,9 @@ LISTING_DEAL_ERROR_FA = {
     "invalid_decision": "ثبت تصمیم ممکن نشد.",
     "already_decided": "برای این پرونده قبلاً تصمیم ثبت شده است.",
     "not_found": "درخواست پیدا نشد.",
+    "deed_docs_required": "برای ثبت معامله، ابتدا مدارک ملک را در ویرایش آگهی بارگذاری کنید.",
+    "deed_docs_pending": "مدارک این آگهی هنوز توسط پشتیبانی وینور بررسی نشده است.",
+    "deed_docs_rejected": "مدارک این آگهی رد شده است. پس از بارگذاری مجدد، منتظر بررسی پشتیبانی بمانید.",
 }
 
 
@@ -1461,6 +1464,17 @@ def _commit_started_deal(
     if not holder and _partner_open_tx_count(assignments, partner_phone) >= 2:
         return "deal_limit", None
 
+    lands = load_ads_cached() or lands or []
+    land = next(
+        (l for l in (lands or []) if isinstance(l, dict) and str(l.get("code") or "").strip() == code),
+        None,
+    )
+    from app.listings.deed import assert_documents_for_deal, mark_docs_pending
+    from app.listings.service import save_listings
+    docs_err = assert_documents_for_deal(land)
+    if docs_err:
+        return docs_err, None
+
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     for a in assignments:
         if not isinstance(a, dict) or not _assignment_can_start(a):
@@ -1475,11 +1489,16 @@ def _commit_started_deal(
         a["transaction_started_at"] = now
     save_express_assignments(assignments)
 
-    lands = load_ads_cached() or []
-    land = next(
-        (l for l in (lands or []) if isinstance(l, dict) and str(l.get("code") or "").strip() == code),
-        None,
-    )
+    if isinstance(land, dict):
+        mark_docs_pending(land)
+        try:
+            save_listings(lands)
+        except Exception:
+            try:
+                from app.utils.storage import save_ads
+                save_ads(lands)
+            except Exception:
+                pass
     from .new_land_sms import (
         resolve_express_land_commission_amount,
         resolve_express_land_commission_pct,

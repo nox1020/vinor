@@ -31,6 +31,8 @@ def _published(code, *, created_at, published_at=None, title="ملک منتشر"
         "price_total": 1_000_000,
         "payment_method": "نقدی",
         "images": ["photo.jpg"],
+        "deed_type": "other",
+        "deed_type_source": "explicit",
         "created_at": created_at,
         "extras": extras,
     }
