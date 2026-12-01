@@ -60,7 +60,7 @@ class AssetLinksRouteTests(unittest.TestCase):
         self.assertEqual(ver.headers.get("Cache-Control"), "no-store")
         body = json.loads(ver.get_data(as_text=True))
         self.assertEqual(body["sha"], short)
-        self.assertEqual(body.get("full_sha"), full)
+        self.assertNotIn("full_sha", body)
         self.assertEqual(body["version"], count)
         self.assertRegex(body["sha"], r"^[0-9a-f]{7}$")
 
@@ -89,7 +89,7 @@ class AssetLinksRouteTests(unittest.TestCase):
             sha_file.write_text("  AbCdEf0123456789abcd\n", encoding="utf-8")
             from_file = release_payload(inst, bare)
             self.assertEqual(from_file["sha"], "abcdef0")
-            self.assertEqual(from_file["full_sha"], "abcdef0123456789abcd")
+            self.assertNotIn("full_sha", from_file)
 
             sha_file.write_text("nope\n", encoding="utf-8")
             os.utime(sha_file, (time.time() + 5, time.time() + 5))
@@ -99,7 +99,7 @@ class AssetLinksRouteTests(unittest.TestCase):
             finally:
                 os.environ.pop("VINOR_DEPLOYED_SHA", None)
             self.assertEqual(from_env["sha"], "1234567")
-            self.assertEqual(from_env["full_sha"], "1234567890abcdef")
+            self.assertNotIn("full_sha", from_env)
 
             sha_file.write_text("deadbee\n", encoding="utf-8")
             os.utime(sha_file, (time.time() + 10, time.time() + 10))
@@ -127,7 +127,7 @@ class AssetLinksRouteTests(unittest.TestCase):
             (heads / "main").write_text(loose + "\n", encoding="utf-8")
             from_git = release_payload(inst, bare)
             self.assertEqual(from_git["sha"], loose[:7])
-            self.assertEqual(from_git["full_sha"], loose)
+            self.assertNotIn("full_sha", from_git)
 
             (heads / "main").unlink()
             packed = "abcdefabcdefabcdefabcdefabcdefabcdefabcd"
@@ -140,7 +140,7 @@ class AssetLinksRouteTests(unittest.TestCase):
             self._bump_invalid_sha(sha_file, 15)
             from_pack = release_payload(inst, bare)
             self.assertEqual(from_pack["sha"], packed[:7])
-            self.assertEqual(from_pack["full_sha"], packed)
+            self.assertNotIn("full_sha", from_pack)
 
             (git_dir / "packed-refs").unlink()
             detached = "fedcba9876543210fedcba9876543210fedcba98"
@@ -148,7 +148,7 @@ class AssetLinksRouteTests(unittest.TestCase):
             self._bump_invalid_sha(sha_file, 20)
             from_head = release_payload(inst, bare)
             self.assertEqual(from_head["sha"], detached[:7])
-            self.assertEqual(from_head["full_sha"], detached)
+            self.assertNotIn("full_sha", from_head)
 
             linked = Path(tmp) / "linked"
             linked.mkdir()
@@ -161,7 +161,7 @@ class AssetLinksRouteTests(unittest.TestCase):
             inst2.mkdir()
             from_gitdir = release_payload(inst2, linked)
             self.assertEqual(from_gitdir["sha"], detached[:7])
-            self.assertEqual(from_gitdir["full_sha"], detached)
+            self.assertNotIn("full_sha", from_gitdir)
             self.assertEqual(from_gitdir["version"], "9")
 
     @staticmethod

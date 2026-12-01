@@ -362,3 +362,30 @@ def test_logged_in_panel_renders_with_prefixed_forms(probot_env, tmp_path, monke
     assert 'action="/api/command"' not in html
     assert html.count('name="csrf_token"') >= 5
     assert "111:env-token" not in html
+
+
+def test_probot_login_is_rate_limited(probot_env, tmp_path, monkeypatch):
+    from probot import login_limit
+
+    monkeypatch.setenv("PROBOT_BALE_TOKEN", "111:env-token")
+    monkeypatch.setenv("PROBOT_ADMIN_ID", "777")
+    monkeypatch.setattr(login_limit, "LIMIT", 3)
+    _app, client = _make_client(tmp_path, monkeypatch)
+    page = client.get("/probot/login")
+    html = page.get_data(as_text=True)
+    token = re.search(r'name="csrf_token" value="([^"]+)"', html).group(1)
+    env = {"REMOTE_ADDR": "203.0.113.80"}
+    for _ in range(3):
+        bad = client.post(
+            "/probot/login",
+            data={"phone": "09120001111", "password": "wrong", "csrf_token": token},
+            environ_base=env,
+        )
+        assert bad.status_code == 200
+    locked = client.post(
+        "/probot/login",
+        data={"phone": "09120001111", "password": "wrong", "csrf_token": token},
+        environ_base=env,
+    )
+    assert locked.status_code == 200
+    assert "تعداد تلاش بیش از حد است" in locked.get_data(as_text=True)
