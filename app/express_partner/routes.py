@@ -240,7 +240,8 @@ def _build_partner_dashboard_lands(
     q = (search_query or '').strip().lower()
     tag = (filter_tag or '').strip().lower()
     cat = (filter_cat or '').strip()
-    deed = (filter_deed or '').strip().lower()
+    from app.listings.deed import normalize_deed_filter
+    deed = normalize_deed_filter(filter_deed)
 
     try:
         assignments = load_express_assignments() or []
@@ -777,8 +778,9 @@ def _is_mobile_partner_client() -> bool:
     )
 
 
-def _dashboard_request_has_filters(search_query: str, selected_cities: list, filter_tag: str, filter_cat: str) -> bool:
-    return bool(search_query or selected_cities or filter_tag or filter_cat)
+def _dashboard_request_has_filters(search_query: str, selected_cities: list, filter_tag: str, filter_cat: str, filter_deed: str = '') -> bool:
+    from app.listings.deed import normalize_deed_filter
+    return bool(search_query or selected_cities or filter_tag or filter_cat or normalize_deed_filter(filter_deed))
 
 
 OTP_TTL_SECONDS = 120  # fallback if config unavailable
@@ -4708,7 +4710,8 @@ def home_data():
     # The Android Home feed must not depend on promotional carousel settings.
     # Give Home a direct, public-safe catalog as well as the optional promoted ads.
     try:
-        payload['public_lands'] = _public_lands_payload(limit=50)
+        from app.listings.deed import normalize_deed_filter as _norm_deed
+        payload['public_lands'] = _public_lands_payload(limit=50, deed=_norm_deed(request.args.get('deed')))
     except Exception:
         current_app.logger.exception('could not build public Home listing feed')
         payload['public_lands'] = []
@@ -5657,7 +5660,8 @@ def _dashboard_data_payload(me_phone, profile, has_pending_app, assigned_lands, 
             detail_url = ''
         from app.listings.deed import public_deed_payload
         deed = public_deed_payload(land)
-        lands_json.append({
+        from app.listings.deed import redact_document_fields
+        lands_json.append(redact_document_fields({
             'code': code,
             'title': _text_field(land.get('title'), '—'),
             'price_total': int(land.get('price_total') or land.get('price') or 0),
@@ -5675,7 +5679,7 @@ def _dashboard_data_payload(me_phone, profile, has_pending_app, assigned_lands, 
             'created_at': _text_field(land.get('created_at')),
             'image_url': partner_card_image_url(land) or None,
             'detail_url': detail_url,
-        })
+        }))
     out = {
         'success': True,
         'profile': profile is not None,
@@ -5690,10 +5694,13 @@ def _dashboard_data_payload(me_phone, profile, has_pending_app, assigned_lands, 
     return out
 
 
-def _public_lands_payload(limit=50):
+def _public_lands_payload(limit=50, deed=None):
     """فقط ملک‌های عمومی منتشرشده؛ فید اپ مستقل از تنظیمات تبلیغات خانه."""
     from ..utils.images import partner_card_image_url
     from app.utils.public_listings import is_publicly_visible_listing
+    from app.listings.deed import listing_matches_deed, normalize_deed_filter, redact_document_fields
+
+    want = normalize_deed_filter(deed)
 
     def _img_url(land):
         url = partner_card_image_url(land if isinstance(land, dict) else {})
@@ -5716,6 +5723,8 @@ def _public_lands_payload(limit=50):
         code = str(land.get('code') or '').strip()
         if not code:
             continue
+        if want and not listing_matches_deed(land, want):
+            continue
         try:
             price_total = int(land.get('price_total') or land.get('price') or 0)
         except (TypeError, ValueError):
@@ -5732,7 +5741,7 @@ def _public_lands_payload(limit=50):
         image_count = len(images) if isinstance(images, list) else int(bool(image_url))
         from app.listings.deed import public_deed_payload
         deed = public_deed_payload(land)
-        lands_json.append({
+        lands_json.append(redact_document_fields({
             'code': code,
             'title': str(land.get('title') or '—').strip(),
             'price_total': price_total,
@@ -5754,7 +5763,7 @@ def _public_lands_payload(limit=50):
             'source': 'vinor',
             'published_for_sale': True,
             'image_count': image_count,
-        })
+        }))
         if len(lands_json) >= max(1, int(limit or 50)):
             break
     return lands_json
@@ -5883,6 +5892,8 @@ def _vinor_land_to_home_ad(land: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         commission_amount = int(land.get('_commission_amount') or 0)
     except Exception:
         commission_amount = 0
+    from app.listings.deed import public_deed_payload
+    deed = public_deed_payload(land)
     return {
         'token': code,
         'title': title,
@@ -5904,6 +5915,8 @@ def _vinor_land_to_home_ad(land: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         'size': land.get('size') if land.get('size') not in (None, '') else '',
         'city': city,
         'created_at': str(land.get('created_at') or land.get('updated_at') or '').strip(),
+        'deed_type': deed.get('deed_type') or '',
+        'deed_type_label': deed.get('deed_type_label') or '',
     }
 
 
@@ -5976,6 +5989,12 @@ def _home_ads_for_api() -> tuple:
         district_name = str(ad.get('district') or '').strip()
         if district_name:
             row['district'] = district_name
+        src = str(ad.get('source') or '').strip().lower()
+        if src == 'vinor' or ad.get('deed_type'):
+            from app.listings.deed import public_deed_payload
+            deed = public_deed_payload(ad)
+            row['deed_type'] = deed.get('deed_type') or ''
+            row['deed_type_label'] = deed.get('deed_type_label') or ''
         out.append(row)
     return out, len(out)
 
@@ -6048,6 +6067,8 @@ def _merge_home_ads_carousel(
 @require_partner_access(allow_pending=True, allow_guest=True)
 def dashboard_data():
     """API JSON برای اپ اندروید: داده داشبورد (فایل‌های ارسالی، آمار، وضعیت)."""
+    from app.listings.deed import normalize_deed_filter
+
     me_phone = (session.get("user_phone") or "").strip()
     profile = getattr(g, 'express_partner_profile', None)
     apps = load_express_partner_apps() or []
@@ -6066,7 +6087,7 @@ def dashboard_data():
         search_query=(request.args.get('q') or '').strip(),
         filter_tag=(request.args.get('tag') or '').strip(),
         filter_cat=(request.args.get('cat') or '').strip(),
-        filter_deed=(request.args.get('deed') or '').strip(),
+        filter_deed=normalize_deed_filter(request.args.get('deed')),
     )
     if len(assigned_lands) > DASHBOARD_INITIAL_CARD_LIMIT:
         assigned_lands, _ = _truncate_dashboard_lands(assigned_lands, DASHBOARD_INITIAL_CARD_LIMIT)
@@ -6082,7 +6103,7 @@ def dashboard_data():
     payload = _dashboard_data_payload(me_phone, profile, has_pending_app, assigned_lands, total_commission, pending_commission, sold_count, expired_count, is_approved)
     # همیشه لیست عمومی را بفرست تا اپ در صورت خالی بودن assigned_lands هم کارت‌ها را نشان دهد
     try:
-        payload['public_lands'] = _public_lands_payload(limit=50)
+        payload['public_lands'] = _public_lands_payload(limit=50, deed=normalize_deed_filter(request.args.get('deed')))
     except Exception:
         payload['public_lands'] = []
     resp = jsonify(payload)
@@ -6095,7 +6116,8 @@ def dashboard_data():
 def api_public_lands():
     """لیست فایل‌های عمومی منتشرشدهٔ اکسپرس برای اپ، مستقل از ورود."""
     try:
-        payload = _public_lands_payload(limit=50)
+        from app.listings.deed import normalize_deed_filter
+        payload = _public_lands_payload(limit=50, deed=normalize_deed_filter(request.args.get('deed')))
     except Exception:
         current_app.logger.exception('could not load public listing feed')
         return jsonify({'success': False, 'public_lands': []}), 503
@@ -6381,6 +6403,7 @@ def _search_read_args() -> Dict[str, Any]:
     sort = str(request.args.get('sort') or '').strip().lower()
     if sort not in _SEARCH_SORT_LABELS:
         sort = 'newest'
+    from app.listings.deed import normalize_deed_filter
     return {
         'q': q,
         'city': city,
@@ -6390,6 +6413,7 @@ def _search_read_args() -> Dict[str, Any]:
         'area_min': area_min,
         'area_max': area_max,
         'sort': sort,
+        'deed': normalize_deed_filter(request.args.get('deed')),
     }
 
 
@@ -6473,6 +6497,9 @@ def _search_ad_visible(ad: Dict[str, Any], flt: Dict[str, Any]) -> bool:
             return False
         if flt.get('area_max') is not None and area > int(flt['area_max']):
             return False
+    from app.listings.deed import listing_matches_deed
+    if not listing_matches_deed(ad, flt.get('deed')):
+        return False
     return True
 
 
@@ -6500,6 +6527,10 @@ def _search_view_state(flt: Dict[str, Any], count: int) -> Dict[str, Any]:
     area_on = area_min is not None or area_max is not None
     district_on = bool(districts)
     sort_on = sort != 'newest'
+    from app.listings.deed import DEED_TYPE_LABELS, normalize_deed_filter
+    deed = normalize_deed_filter(flt.get('deed'))
+    deed_on = bool(deed)
+    deed_label = DEED_TYPE_LABELS.get(deed, '') if deed_on else 'نوع سند'
     price_label = _search_price_chip_label(price_min, price_max)
     return {
         'q': flt.get('q') or '',
@@ -6510,6 +6541,10 @@ def _search_view_state(flt: Dict[str, Any], count: int) -> Dict[str, Any]:
         'area_min': area_min,
         'area_max': area_max,
         'sort': sort,
+        'deed': deed,
+        'deed_label': deed_label,
+        'deed_on': deed_on,
+        'deed_aria': ('فیلتر نوع سند' if not deed_on else f'فیلتر نوع سند، انتخاب‌شده: {deed_label}'),
         'sort_label': _SEARCH_SORT_LABELS.get(sort, 'جدیدترین'),
         'price_label': price_label,
         'price_aria': _search_price_aria(price_min, price_max, price_label),
@@ -6517,14 +6552,14 @@ def _search_view_state(flt: Dict[str, Any], count: int) -> Dict[str, Any]:
         'area_aria': (
             'فیلتر متراژ'
             if not area_on
-            else 'فیلتر متراژ، انتخاب‌شده: ' + _search_area_chip_label(area_min, area_max).replace('\u2013', ' تا ')
+            else 'فیلتر متراژ، انتخاب‌شده: ' + _search_area_chip_label(area_min, area_max).replace('–', ' تا ')
         ),
         'district_label': _search_district_chip_label(districts),
         'price_on': price_on,
         'area_on': area_on,
         'district_on': district_on,
         'sort_on': sort_on,
-        'has_filters': bool((flt.get('q') or '') or price_on or area_on or district_on or sort_on),
+        'has_filters': bool((flt.get('q') or '') or price_on or area_on or district_on or sort_on or deed_on),
         'count': int(count or 0),
         'clear_href': _search_clear_path(str(flt.get('city') or '')),
     }

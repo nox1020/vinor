@@ -66,7 +66,7 @@ def test_active_chip_is_tinted_outline_not_solid_green():
 
 def test_each_chip_has_icon_and_caret_or_clear():
     markup = FEED.read_text(encoding="utf-8")
-    for key, flag in (("sort", "sort_on"), ("district", "district_on"), ("price", "price_on"), ("area", "area_on")):
+    for key, flag in (("sort", "sort_on"), ("deed", "deed_on"), ("district", "district_on"), ("price", "price_on"), ("area", "area_on")):
         start = markup.index(f'data-filter-chip="{key}"')
         chip = markup[start:markup.index('data-filter-chip=', start + 20) if key != "area" else markup.index('</div>', markup.index('data-clear-filter="area"'))]
         assert 'class="vn-search-chip__icon"' in chip
@@ -76,7 +76,8 @@ def test_each_chip_has_icon_and_caret_or_clear():
     assert "[data-clear-filter]" in script and "e.stopPropagation();" in script
     for case in ("case 'sort': state.sort = 'newest';", "case 'district': state.districts = [];",
                  "case 'price': state.price_min = null; state.price_max = null;",
-                 "case 'area': state.area_min = null; state.area_max = null;"):
+                 "case 'area': state.area_min = null; state.area_max = null;",
+                 "case 'deed': state.deed = '';"):
         assert case in script
     assert "syncStripFade" in script and "{ passive: true }" in script
 

@@ -387,3 +387,218 @@ def test_listing_form_contains_deed_section(app, client):
         data = meta.get_json() or {}
         values = {d["value"] for d in data.get("deed_types") or []}
         assert values == {"single_deed", "qolnameh", "mosha", "other"}
+
+
+def _admin_edit_payload(rec, **overrides):
+    data = {
+        "title": rec["title"],
+        "location": rec["location"],
+        "city": rec["city"],
+        "size": str(rec.get("size") or "10000"),
+        "price_total": str(rec.get("price_total") or "5000000000"),
+        "payment_method": rec.get("payment_method") or "نقدی",
+        "vinor_contact": rec.get("vinor_contact") or "09121471301",
+        "express_commission_pct": "2",
+        "deed_type": rec.get("deed_type") or "single_deed",
+        "images": list(rec.get("images") or ["photo.jpg"]),
+    }
+    if rec.get("deed_share_pct") not in (None, ""):
+        data["deed_share_pct"] = str(rec["deed_share_pct"])
+    if rec.get("deed_tracking_code"):
+        data["deed_tracking_code"] = rec["deed_tracking_code"]
+    data.update(overrides)
+    return data
+
+
+def test_normalize_deed_filter_ignores_invalid():
+    from app.listings.deed import normalize_deed_filter, SINGLE_DEED
+
+    assert normalize_deed_filter(None) == ""
+    assert normalize_deed_filter("") == ""
+    assert normalize_deed_filter("not_a_deed") == ""
+    assert normalize_deed_filter("SINGLE_DEED") == SINGLE_DEED
+
+
+def test_public_listing_view_redacts_document_fields(app):
+    from app.utils.public_listings import public_listing_view
+
+    view = public_listing_view({
+        "code": "99",
+        "title": "زمین عمومی",
+        "is_express": True,
+        "public": True,
+        "deed_type": "single_deed",
+        "express_documents": ["secret.pdf"],
+        "document_1": "secret.pdf",
+        "description": "/express-docs/secret.pdf",
+        "location": "دماوند",
+    })
+    assert "express_documents" not in view
+    assert "document_1" not in view
+    assert "description" not in view
+    assert view.get("deed_type") == "single_deed"
+    blob = str(view)
+    assert "secret.pdf" not in blob
+    assert "/express-docs/" not in blob
+
+
+def test_live_home_deed_badge_and_filter(app, client):
+    rec_single, err = _create(app, deed_type="single_deed", title="زمین تک‌برگ آزمون سند وینور")
+    assert err is None, err
+    rec_mosha, err = _create(app, deed_type="mosha", deed_share_pct="25", title="زمین مشاع آزمون سند وینور")
+    assert err is None, err
+
+    home = client.get("/express/partner/home")
+    html = home.get_data(as_text=True)
+    assert home.status_code == 200, html[:500]
+    assert 'data-filter-chip="deed"' in html
+    assert "vinorSheetDeed" in html
+    assert "vinor-deed-badge" in html
+    assert "تک‌برگ" in html
+    assert "مشاع" in html
+    assert "زمین تک‌برگ آزمون سند وینور" in html
+    assert "زمین مشاع آزمون سند وینور" in html
+
+    search = client.get("/express/partner/search")
+    search_html = search.get_data(as_text=True)
+    assert search.status_code == 200
+    assert 'data-filter-chip="deed"' in search_html
+    assert "vinor-deed-badge" in search_html
+
+    filtered = client.get("/express/partner/home?deed=single_deed")
+    filtered_html = filtered.get_data(as_text=True)
+    assert filtered.status_code == 200
+    assert "زمین تک‌برگ آزمون سند وینور" in filtered_html
+    assert "زمین مشاع آزمون سند وینور" not in filtered_html
+    assert '"deed": "single_deed"' in filtered_html or '"deed":"single_deed"' in filtered_html
+
+    empty = client.get("/express/partner/search?deed=qolnameh")
+    empty_html = empty.get_data(as_text=True)
+    assert empty.status_code == 200
+    assert "زمین تک‌برگ آزمون سند وینور" not in empty_html
+    assert "زمین مشاع آزمون سند وینور" not in empty_html
+    assert "آگهی‌ای با این فیلترها پیدا نشد" in empty_html
+
+
+def test_invalid_deed_query_normalized_everywhere(app, client):
+    rec, err = _create(app, deed_type="single_deed", title="زمین تک‌برگ برای مقدار نامعتبر سند")
+    assert err is None, err
+
+    html_home = client.get("/express/partner/home?deed=not_a_deed").get_data(as_text=True)
+    html_plain = client.get("/express/partner/home").get_data(as_text=True)
+    assert "زمین تک‌برگ برای مقدار نامعتبر سند" in html_home
+    assert "زمین تک‌برگ برای مقدار نامعتبر سند" in html_plain
+    assert '"deed": ""' in html_home or '"deed":""' in html_home
+    assert "not_a_deed" not in html_home
+
+    dash_bad = client.get("/express/partner/dashboard/data?deed=not_a_deed")
+    dash_ok = client.get("/express/partner/dashboard/data")
+    assert dash_bad.status_code == 200 and dash_ok.status_code == 200
+    bad_json = dash_bad.get_json() or {}
+    ok_json = dash_ok.get_json() or {}
+    assert [x.get("code") for x in (bad_json.get("public_lands") or [])] == [
+        x.get("code") for x in (ok_json.get("public_lands") or [])
+    ]
+    assert any(x.get("title") == "زمین تک‌برگ برای مقدار نامعتبر سند" for x in (bad_json.get("public_lands") or []))
+
+    api_bad = client.get("/api/express-search?deed=not_a_deed")
+    api_ok = client.get("/api/express-search")
+    assert api_bad.status_code == 200 and api_ok.status_code == 200
+    assert (api_bad.get_json() or {}).get("count") == (api_ok.get_json() or {}).get("count")
+    titles = [x.get("title") for x in ((api_bad.get_json() or {}).get("lands") or [])]
+    assert "زمین تک‌برگ برای مقدار نامعتبر سند" in titles
+
+
+def test_express_search_deed_fields_and_filter(app, client):
+    rec_single, err = _create(app, deed_type="single_deed", title="جستجوی API تک‌برگ وینور")
+    assert err is None, err
+    rec_other, err = _create(app, deed_type="other", title="جستجوی API سایر وینور")
+    assert err is None, err
+
+    all_rows = client.get("/api/express-search")
+    assert all_rows.status_code == 200
+    payload = all_rows.get_json() or {}
+    by_title = {row.get("title"): row for row in (payload.get("lands") or [])}
+    assert "deed_type" in by_title["جستجوی API تک‌برگ وینور"]
+    assert by_title["جستجوی API تک‌برگ وینور"]["deed_type"] == "single_deed"
+    assert by_title["جستجوی API تک‌برگ وینور"]["deed_type_label"] == "تک‌برگ"
+    assert by_title["جستجوی API سایر وینور"]["deed_type"] == "other"
+
+    only = client.get("/api/express-search?deed=single_deed")
+    assert only.status_code == 200
+    titles = [row.get("title") for row in ((only.get_json() or {}).get("lands") or [])]
+    assert "جستجوی API تک‌برگ وینور" in titles
+    assert "جستجوی API سایر وینور" not in titles
+
+    none = client.get("/api/express-search?deed=qolnameh")
+    assert none.status_code == 200
+    titles = [row.get("title") for row in ((none.get_json() or {}).get("lands") or [])]
+    assert "جستجوی API تک‌برگ وینور" not in titles
+    assert "جستجوی API سایر وینور" not in titles
+    assert (none.get_json() or {}).get("count") == 0 or "جستجوی API" not in " ".join(titles)
+
+    data = client.get("/express/partner/dashboard/data?deed=single_deed").get_json() or {}
+    public_titles = [row.get("title") for row in (data.get("public_lands") or [])]
+    assert "جستجوی API تک‌برگ وینور" in public_titles
+    assert "جستجوی API سایر وینور" not in public_titles
+
+
+def test_admin_edit_applies_deed_and_validation(app, client):
+    rec, err = _create(app, deed_type="single_deed", title="ویرایش ادمین نوع سند آزمون وینور")
+    assert err is None, err
+    code = rec["code"]
+
+    with app.app_context():
+        from app.utils.storage import save_active_cities
+        save_active_cities(["دماوند", "گرمابسرد"])
+
+    with client.session_transaction() as sess:
+        sess["logged_in"] = True
+        sess["username"] = "admin"
+
+    missing = client.post(
+        f"/admin/express/{code}/edit",
+        data=_admin_edit_payload(rec, deed_type=""),
+        follow_redirects=True,
+    )
+    html = missing.get_data(as_text=True)
+    assert missing.status_code == 200
+    assert "نوع سند را انتخاب کنید" in html
+    with app.app_context():
+        from app.listings.service import get_listing
+        assert get_listing(code)["deed_type"] == "single_deed"
+
+    mosha_missing = client.post(
+        f"/admin/express/{code}/edit",
+        data=_admin_edit_payload(rec, deed_type="mosha"),
+        follow_redirects=True,
+    )
+    assert "برای سند مشاع، درصد سهم را وارد کنید" in mosha_missing.get_data(as_text=True)
+    with app.app_context():
+        from app.listings.service import get_listing
+        assert get_listing(code)["deed_type"] == "single_deed"
+
+    ok_mosha = client.post(
+        f"/admin/express/{code}/edit",
+        data=_admin_edit_payload(rec, deed_type="mosha", deed_share_pct="40"),
+        follow_redirects=True,
+    )
+    assert ok_mosha.status_code == 200
+    assert "با موفقیت به‌روزرسانی شد" in ok_mosha.get_data(as_text=True)
+    with app.app_context():
+        from app.listings.service import get_listing
+        updated = get_listing(code)
+        assert updated["deed_type"] == "mosha"
+        assert updated["deed_share_pct"] == 40
+
+    ok_qolnameh = client.post(
+        f"/admin/express/{code}/edit",
+        data=_admin_edit_payload(updated, deed_type="qolnameh"),
+        follow_redirects=True,
+    )
+    assert "با موفقیت به‌روزرسانی شد" in ok_qolnameh.get_data(as_text=True)
+    with app.app_context():
+        from app.listings.service import get_listing
+        final = get_listing(code)
+        assert final["deed_type"] == "qolnameh"
+        assert not final.get("deed_tracking_code")
