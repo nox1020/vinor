@@ -286,17 +286,23 @@ def _get_nardeban_runtime_status():
 @bp.route("/login", methods=["GET", "POST"])
 def login():
     if request.method == "POST":
+        from .login_limit import locked as _login_locked, record_failure as _login_fail
         phone = _normalize_phone(request.form.get("phone", ""))
         password = (request.form.get("password") or "").strip()
-        if not phone:
+        ip = (request.headers.get("X-Forwarded-For") or request.remote_addr or "").split(",")[0].strip()
+        if _login_locked(ip, phone):
+            flash("تعداد تلاش بیش از حد است. کمی بعد دوباره تلاش کنید.", "err")
+        elif not phone:
             flash("شماره موبایل را وارد کنید.", "err")
         elif not password:
             flash("رمز پنل را وارد کنید.", "err")
         else:
             chatid = curd.find_chatid_by_login_phone(phone)
             if not chatid:
+                _login_fail(ip, phone)
                 flash("این شماره در لیست لاگین‌های دیوار ثبت نشده است؛ ابتدا از ربات بله همان شماره را اضافه کنید.", "err")
             elif not curd.verify_web_panel_password(chatid, password):
+                _login_fail(ip, phone)
                 flash(
                     "رمز اشتباه است یا هنوز رمز دریافت نکرده‌اید. پس از اولین «لاگین جدید» موفق در ربات، رمز پنل برایتان ارسال می‌شود.",
                     "err",

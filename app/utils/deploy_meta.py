@@ -31,7 +31,7 @@ _CACHE: dict[str, tuple[int | None, str, dict]] = {}
 
 
 def release_payload(instance_path: str | os.PathLike, repo_root: str | os.PathLike | None = None) -> dict:
-    """JSON-ready ``sha`` / optional ``full_sha`` / ``version`` for this process."""
+    """JSON-ready ``sha`` (7-char) / ``version`` for this process. No full SHA."""
     instance = os.path.abspath(instance_path)
     root = os.path.abspath(repo_root) if repo_root is not None else str(_REPO_ROOT)
     sha_file = os.path.join(instance, "deploy", "current_sha")
@@ -63,8 +63,6 @@ def _build_payload(sha_file: str, repo_root: str) -> dict:
         or _read_git_sha(repo_root)
     )
     payload: dict[str, str] = {"sha": raw[:7] if raw else "unknown"}
-    if raw and len(raw) > 7:
-        payload["full_sha"] = raw
     payload["version"] = _web_version(repo_root)
     return payload
 

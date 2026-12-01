@@ -13,7 +13,6 @@ def _cover_image_urls(cover) -> tuple[str, str, str]:
     url = normalize_upload_url(cover) if cover else ""
     thumb = gallery_display_url(cover) if cover else ""
     return thumb, url, url
-from app.services.notifications import add_notification
 from app.utils.public_listings import public_listing_view
 from app.utils.share_tokens import encode_partner_ref
 from app.utils.apk_version import android_apk_version_payload
@@ -374,20 +373,41 @@ def express_contact_request(code):
                 'error': 'آگهی اکسپرس یافت نشد'
             }), 404
         
-        # Add notification for admin
-        # نیاز به user_id برای ارسال نوتیفیکیشن
-        # در صورت نیاز می‌توان به ادمین یا کاربر خاصی ارسال کرد
-        # add_notification(
-        #     user_id="admin",
-        #     title="درخواست مشاوره اکسپرس",
-        #     body=f"درخواست مشاوره برای آگهی {express_land.get('title', '')} از {name} ({phone})",
-        #     ntype="info",
-        #     ad_id=code
-        # )
-        
+        from datetime import datetime
+
+        from app.auth.otp.phone import canonical_mobile, is_canonical_mobile
+        from app.utils.storage import load_consults, save_consults
+
+        mobile = canonical_mobile(phone)
+        if not is_canonical_mobile(mobile):
+            return jsonify({
+                'success': False,
+                'error': 'شماره تماس نامعتبر است'
+            }), 400
+
+        consults = load_consults() or []
+        if not isinstance(consults, list):
+            consults = []
+        consults.append({
+            "name": name,
+            "phone": mobile,
+            "message": message,
+            "code": code,
+            "date": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "source": "express_contact",
+        })
+        try:
+            save_consults(consults)
+        except Exception:
+            current_app.logger.exception("express contact request failed to persist")
+            return jsonify({
+                'success': False,
+                'error': 'ثبت درخواست ممکن نشد. کمی بعد دوباره تلاش کنید.'
+            }), 500
+
         return jsonify({
             'success': True,
-            'message': 'درخواست شما با موفقیت ارسال شد. تیم پشتیبانی وینور با شما تماس خواهد گرفت.'
+            'message': 'درخواست شما ثبت شد. تیم پشتیبانی وینور با شما تماس خواهد گرفت.'
         })
         
     except Exception as e:

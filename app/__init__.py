@@ -696,8 +696,10 @@ def create_app() -> Flask:
         except Exception:
             pass
 
-        # خروج و به‌روزرسانی پروفایل اپ اندروید (POST با کوکی، بدون CSRF)
-        # خروج وب همکار: بدون CSRF تا با توکن کهنه در تب باز طولانی یا PWA خراب نشود
+        # JSON/APK session endpoints stay exempt. Browser HTML forms that
+        # already ship a csrf_token (admin login/logout, partner web login /
+        # verify / resend / logout) are protected again. GET /version does
+        # not need an exemption.
         for endpoint in (
             "express_partner.api_logout",
             "express_partner.api_profile_update",
@@ -706,10 +708,6 @@ def create_app() -> Flask:
             "express_partner.api_verify",
             "auth_otp.request_otp_view",
             "auth_otp.verify_otp_view",
-            "express_partner.logout",
-            "express_partner.login",
-            "express_partner.verify",
-            "express_partner.otp_resend",
             "express_partner.ai_chat",
             "express_partner.ai_clear",
             "express_partner.ai_switch_thread",
@@ -730,9 +728,6 @@ def create_app() -> Flask:
             "express_partner.create_visit_request",
             "express_partner.mark_in_transaction",
             "ai.chat",
-            "admin.login",
-            "admin.logout",
-            "main.version",
         ):
             try:
                 f = app.view_functions.get(endpoint)
