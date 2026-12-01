@@ -17,6 +17,8 @@ INVALID_SESSION_ENV = "vinor.invalid_session"
 _SKIP_PREFIXES = (
     "/static/",
     "/uploads/",
+    "/private-uploads/",
+    "/consultant-private/",
     "/express-docs/",
     "/.well-known/",
     "/api/",

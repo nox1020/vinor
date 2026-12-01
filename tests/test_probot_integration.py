@@ -77,6 +77,7 @@ def test_config_env_overrides_file(probot_env, monkeypatch):
     # Packaged default is used when the data-dir file is absent.
     assert not (probot_env / "configs.json").exists()
     assert paths.is_configured()
+    assert paths.token_source() == "packaged"
     packed = paths.load_file_config()
     assert packed.get("token")
     assert not str(packed.get("token")).upper().startswith("YOUR_")
@@ -253,12 +254,55 @@ def test_autostart_uses_packaged_default_when_data_dir_empty(probot_env, monkeyp
 
     assert not (probot_env / "configs.json").exists()
     assert paths.is_configured()
+    assert paths.token_source() == "packaged"
     monkeypatch.setenv("PROBOT_AUTOSTART", "1")
     spawned = []
     monkeypatch.setattr(runner, "spawn_detached", lambda: spawned.append(1))
     monkeypatch.setattr(runner, "_last_autostart_check", 0.0)
     runner.maybe_autostart()
     assert spawned == [1]
+
+
+def test_autostart_and_config_see_bale_token_file(probot_env, monkeypatch):
+    from probot import paths, runner
+
+    probot_env.mkdir(parents=True, exist_ok=True)
+    (probot_env / "bale_token").write_text("111:file-token\n", encoding="utf-8")
+    monkeypatch.delenv("PROBOT_BALE_TOKEN", raising=False)
+    monkeypatch.delenv("PROBOT_TOKEN", raising=False)
+    monkeypatch.delenv("BALE_BOT_TOKEN", raising=False)
+    # Admin id still comes from the packaged file (not a secret).
+    assert paths.token_source() == "file"
+    assert paths.load_config()["token"] == "111:file-token"
+    assert paths.is_configured()
+    monkeypatch.setenv("PROBOT_AUTOSTART", "1")
+    spawned = []
+    monkeypatch.setattr(runner, "spawn_detached", lambda: spawned.append(1))
+    monkeypatch.setattr(runner, "_last_autostart_check", 0.0)
+    runner.maybe_autostart()
+    assert spawned == [1]
+
+
+def test_token_env_aliases_and_precedence(probot_env, monkeypatch):
+    from probot import paths
+
+    probot_env.mkdir(parents=True, exist_ok=True)
+    (probot_env / "bale_token").write_text("111:file-token\n", encoding="utf-8")
+    (probot_env / "configs.json").write_text(
+        '{"token": "111:data-token", "admin": 777}', encoding="utf-8"
+    )
+    monkeypatch.delenv("PROBOT_BALE_TOKEN", raising=False)
+    monkeypatch.delenv("PROBOT_TOKEN", raising=False)
+    monkeypatch.delenv("BALE_BOT_TOKEN", raising=False)
+    assert paths.token_source() == "file"
+    assert paths.load_config()["token"] == "111:file-token"
+
+    monkeypatch.setenv("BALE_BOT_TOKEN", "111:alias-token")
+    assert paths.token_source() == "env"
+    assert paths.load_config()["token"] == "111:alias-token"
+
+    monkeypatch.setenv("PROBOT_BALE_TOKEN", "111:env-token")
+    assert paths.load_config()["token"] == "111:env-token"
 
 
 def test_seed_data_config_copies_packaged_not_empty(probot_env):

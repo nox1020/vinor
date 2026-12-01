@@ -679,120 +679,26 @@ def connection_check():
 
 @main_bp.route("/uploads/<path:filename>", endpoint="uploaded_file")
 def uploaded_file(filename):
-    """سرو فایل‌های آپلود — با پشتیبانی resize اختیاری (?w=&q=)."""
-    from ..utils.images import (
-        make_resized_upload_response,
-        parse_resize_request_args,
-        redirect_if_legacy_variant_request,
-    )
+    """سرو فایل‌های آپلود عمومی — مسیر خارج از ریشه یا فایل خصوصی = ۴۰۴."""
+    from app.uploads_access import serve_public_upload
 
-    legacy_redirect = redirect_if_legacy_variant_request()
-    if legacy_redirect is not None:
-        return legacy_redirect
+    return serve_public_upload(filename)
 
-    resize = parse_resize_request_args(request.args)
-    cache_hdr = "public, max-age=86400, stale-while-revalidate=86400"
-    safe_path = os.path.normpath(filename).replace("\\", "/")
 
-    def _try_resized(fp: str):
-        if resize and fp and os.path.isfile(fp):
-            max_w, quality = resize
-            resp = make_resized_upload_response(fp, max_w, quality)
-            if resp is not None:
-                return resp
-        return None
+@main_bp.route("/private-uploads/<path:filename>", endpoint="private_upload")
+def private_upload(filename):
+    """فایل خصوصی همکار: فقط مالک یا ادمین؛ در غیر این صورت ۴۰۴."""
+    from app.uploads_access import serve_authorized_private_upload
 
-    def _maybe_set_apk_download_name(resp):
-        try:
-            fn_norm = (filename or '').replace('\\', '/')
-            if fn_norm.lower().endswith('.apk') and fn_norm.startswith('apk/'):
-                try:
-                    from ..utils.short_urls import apk_public_download_filename
-                    from ..utils.storage import load_settings
-                    settings = load_settings() or {}
-                except Exception:
-                    settings = {}
-                wanted_url = str(settings.get('android_apk_url') or '')
-                download_as = apk_public_download_filename(settings)
-                if wanted_url and download_as:
-                    try:
-                        wanted_base = os.path.basename(wanted_url)
-                    except Exception:
-                        wanted_base = ''
-                    if wanted_base and wanted_base == os.path.basename(fn_norm):
-                        try:
-                            disp = (
-                                "attachment; filename*=UTF-8''"
-                                + quote(download_as)
-                                + '; filename="'
-                                + download_as
-                                + '"'
-                            )
-                            resp.headers['Content-Disposition'] = disp
-                        except Exception:
-                            resp.headers['Content-Disposition'] = (
-                                'attachment; filename="' + download_as + '"'
-                            )
-                        resp.headers['Content-Type'] = (
-                            'application/vnd.android.package-archive'
-                        )
-                        resp.headers['X-Content-Type-Options'] = 'nosniff'
-        except Exception:
-            pass
-        return resp
+    return serve_authorized_private_upload(filename)
 
-    try:
-        base_cfg = current_app.config.get("UPLOAD_FOLDER")
-        if base_cfg:
-            fp_cfg = os.path.join(base_cfg, safe_path)
-            resized = _try_resized(fp_cfg)
-            if resized is not None:
-                return resized
-            if os.path.isfile(fp_cfg):
-                resp = send_from_directory(base_cfg, safe_path)
-                resp = _maybe_set_apk_download_name(resp)
-                resp.headers["Cache-Control"] = cache_hdr
-                return resp
-    except Exception:
-        pass
 
-    for folder in (
-        os.path.join(data_dir(), "uploads"),
-        os.path.join(legacy_dir(), "uploads"),
-    ):
-        fp = os.path.join(folder, safe_path)
-        resized = _try_resized(fp)
-        if resized is not None:
-            return resized
-        if os.path.isfile(fp):
-            resp = send_from_directory(folder, safe_path)
-            resp = _maybe_set_apk_download_name(resp)
-            resp.headers["Cache-Control"] = cache_hdr
-            return resp
+@main_bp.route("/consultant-private/<int:partner_id>/<path:filename>", endpoint="consultant_private_file")
+def consultant_private_file(partner_id, filename):
+    """مدارک مشاور: فقط مالک یا ادمین؛ در غیر این صورت ۴۰۴."""
+    from app.uploads_access import serve_authorized_consultant_file
 
-    try:
-        static_root = current_app.static_folder
-        candidates = []
-        if filename.startswith('uploads/'):
-            candidates.append(os.path.join(static_root, filename))
-            candidates.append(os.path.join(static_root, filename.lstrip('/')))
-        else:
-            candidates.append(os.path.join(static_root, 'uploads', filename))
-        for cand in candidates:
-            resized = _try_resized(cand)
-            if resized is not None:
-                return resized
-            if os.path.isfile(cand):
-                rel_dir = os.path.dirname(os.path.relpath(cand, static_root))
-                fn = os.path.basename(cand)
-                resp = send_from_directory(os.path.join(static_root, rel_dir), fn)
-                resp = _maybe_set_apk_download_name(resp)
-                resp.headers["Cache-Control"] = cache_hdr
-                return resp
-    except Exception:
-        pass
-
-    abort(404, description="File not found")
+    return serve_authorized_consultant_file(partner_id, filename)
 
 
 @main_bp.route("/express-docs/<filename>")

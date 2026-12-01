@@ -62,9 +62,24 @@ def otp_ip_hourly_limit() -> int:
 
 
 def otp_digits() -> int:
-    """All Vinor login surfaces use the same length (default 5 for SMS/Android)."""
+    """User / APK login length (default 5). Admin uses admin_otp_digits()."""
     n = _env_int("VINOR_OTP_DIGITS", 5)
     return n if 4 <= n <= 8 else 5
+
+
+def admin_otp_digits() -> int:
+    """Admin panel codes are 6 digits by default (independent of the APK)."""
+    n = _env_int("VINOR_ADMIN_OTP_DIGITS", 6)
+    return n if 4 <= n <= 8 else 6
+
+
+def otp_lockout_failures() -> int:
+    """Cumulative wrong verifies (per phone, and per public IP) before lockout."""
+    return max(1, _env_int("VINOR_OTP_LOCKOUT_FAILURES", 10))
+
+
+def otp_lockout_seconds() -> int:
+    return max(60, _env_int("VINOR_OTP_LOCKOUT_SECONDS", 1800))
 
 
 def expose_otp_in_dev() -> bool:

@@ -62,7 +62,8 @@
       <label class="ad-field">
         <span data-i18n="login.otp_label">کد ورود پیامکی</span>
         <input name="otp_code" type="text" inputmode="numeric" autocomplete="one-time-code" dir="ltr" autofocus
-               placeholder="مثلاً ۱۲۳۴۵" data-i18n-placeholder="login.otp_placeholder"
+               placeholder="مثلاً ۱۲۳۴۵۶" data-i18n-placeholder="login.otp_placeholder"
+               maxlength="6" minlength="6" pattern="[0-9]{6}"
                class="ad-input ad-otp-input">
       </label>
 
@@ -70,7 +71,7 @@
 
       <p class="ad-login-timer"><span id="otpCooldownText"></span></p>
       <div id="resendWrap" class="hidden">
-        <button type="submit" name="action" value="send" class="ad-btn ad-btn-ghost ad-btn-block" data-i18n="login.resend">ارسال مجدد کد</button>
+        <button type="submit" name="action" value="send" class="ad-btn ad-btn-ghost ad-btn-block" data-i18n="login.resend">ارسال کد</button>
       </div>
     </form>
   </main>

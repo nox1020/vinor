@@ -570,6 +570,15 @@ def create_app() -> Flask:
             pass
         return resp
 
+    @app.after_request
+    def apply_security_headers(resp):
+        try:
+            from .security_headers import apply_security_headers as _apply
+
+            return _apply(resp, request)
+        except Exception:
+            return resp
+
     # Express Partner blueprint
     try:
         from .express_partner import express_partner_bp
@@ -1024,7 +1033,7 @@ def create_app() -> Flask:
         # Public dynamic paths (prefix-based)
         # /express-docs/ itself enforces owner/admin and returns 404 otherwise
         # (must not redirect guests to login — that would confirm the route).
-        public_prefixes = ("/express/", "/express-docs/", "/uploads/", "/ai/", "/r/", "/property/")
+        public_prefixes = ("/express/", "/express-docs/", "/uploads/", "/private-uploads/", "/consultant-private/", "/ai/", "/r/", "/property/")
         if request.path.startswith(public_prefixes):
             if debug:
                 current_app.logger.debug("PASS (public-prefix): %s", request.path)

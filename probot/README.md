@@ -12,12 +12,12 @@
 | `dapi.py` | API دیوار و رلهٔ پرداخت |
 | `curds.py` | دیتابیس SQLite (`bot.db`) |
 | `tokens_manager.py` | `tokens.json` |
-| `loadConfig.py`، `paths.py` | تنظیمات: پیش‌فرض‌ها ← `configs.json` ← env |
+| `loadConfig.py`، `paths.py` | تنظیمات: پیش‌فرض‌ها ← `configs.json` ← فایل توکن ← env |
 | `runner.py`، `run.py` | اجرای تک‌نمونه: `python -m probot.run` |
 | `configs.json.example` | نمونهٔ تنظیمات، بدون مقدار واقعی |
-| `configs.json` | پیش‌فرض داخل بسته؛ فقط وقتی فایل پوشهٔ داده نباشد خوانده می‌شود |
+| `configs.json` | پیش‌فرض داخل بسته؛ آخرین پشتیبان وقتی env / فایل توکن / فایل پوشهٔ داده نباشند |
 
-پیش‌فرض `probot/configs.json` (توکن بله، شناسهٔ ادمین، رمز پنل) در گیت است تا ربات روی سرور بدون تنظیم دستی بالا بیاید. `bot.db`، `tokens.json`، لاگ‌ها و نشست‌های دیوار در گیت نیستند و فقط در پوشهٔ داده می‌مانند.
+توکن را ترجیحاً در متغیر محیطی (`PROBOT_BALE_TOKEN` یا `PROBOT_TOKEN` یا `BALE_BOT_TOKEN`) یا در فایل بدون‌نسخهٔ `$INSTANCE_PATH/probot/bale_token` بگذارید. این فایل با git pull روی cPanel پاک نمی‌شود و هم `maybe_autostart` و هم `scripts/probot_cron.sh` آن را می‌بینند. اگر هیچ‌کدام نباشد، `instance/probot/configs.json` و در آخر فایل بسته‌شدهٔ `probot/configs.json` به‌عنوان پشتیبان موقت خوانده می‌شوند. `bot.db`، `tokens.json`، لاگ‌ها و نشست‌های دیوار فقط در پوشهٔ داده می‌مانند.
 
 ## پوشهٔ داده (خارج از گیت)
 
@@ -34,7 +34,7 @@ env بر `configs.json` اولویت دارد:
 
 | env | کلید در configs.json |
 |---|---|
-| `PROBOT_BALE_TOKEN` | `token` |
+| `PROBOT_BALE_TOKEN` / `PROBOT_TOKEN` / `BALE_BOT_TOKEN` | `token` |
 | `PROBOT_ADMIN_ID` | `admin` |
 | `PROBOT_WEB_PASSWORD` | `web_password` |
 | `PROBOT_DIVAR_RELAY_URL` / `PROBOT_DIVAR_RELAY_SECRET` | `divar_relay_url` / `divar_relay_secret` |
@@ -45,9 +45,29 @@ env بر `configs.json` اولویت دارد:
 
 ساعت‌ها و روزهای فعال را خود ربات و پنل در `configs.json` همان پوشهٔ داده ذخیره می‌کنند.
 
-اگر فایل پوشهٔ داده نباشد، پیش‌فرض `probot/configs.json` خوانده می‌شود و ربات با همان بالا می‌آید. نوشتن ساعت‌ها و روزها همیشه روی فایل پوشهٔ داده است تا deploy درخت بسته را عوض کند ولی تنظیمات زمان اجرا از بین نرود. env همچنان بر هر دو فایل اولویت دارد.
+ترتیب بارگذاری توکن: env، سپس `instance/probot/bale_token`، سپس `instance/probot/configs.json`، سپس فایل بسته‌شدهٔ `probot/configs.json` (پشتیبان موقت). نوشتن ساعت‌ها و روزها همیشه روی فایل پوشهٔ داده است تا deploy درخت بسته را عوض کند ولی تنظیمات زمان اجرا از بین نرود.
 
 اگر توکن و ادمین موجود نباشند (یا `PROBOT_ENABLED=0` باشد)، ربات خاموش است و `/probot` صفحهٔ «فعال نشده» (کد 503) نشان می‌دهد؛ وینور خودش اثری نمی‌بیند.
+
+## گذاشتن توکن در cPanel (پیشنهادی، قبل از حذف توکن از گیت)
+
+این به‌روزرسانی خودِ توکن را از فایل گیت برنمی‌دارد؛ ربات بدون فایل/env هم با پشتیبان بسته‌شده بالا می‌ماند. با این حال بهتر است توکن **جدید** را از همین حالا در سرور بگذارید تا حذف بعدی از گیت ربات را خاموش نکند. مقدار توکن را در هیچ چتی نگذارید.
+
+1. در بله یک توکن **جدید** بسازید؛ توکن قدیم را هنوز باطل نکنید.
+2. توکن جدید را فقط در یکی از این دو جا بگذارید:
+   - **پیشنهادی (cron و autostart هر دو می‌بینند):** File Manager → `public_html/vinor/instance/probot/bale_token` — یک خط، فقط خود توکن.
+   - یا Setup Python App → Environment Variables → `PROBOT_BALE_TOKEN`. متغیرهای این بخش ممکن است به cron نرسند؛ اگر cron هم باید ربات را زنده نگه دارد، همان فایل را بسازید.
+3. از Terminal پروژه بررسی کنید (مقدار توکن چاپ نمی‌شود):
+
+```bash
+cd /home/vinorir/public_html/vinor
+INSTANCE_PATH=/home/vinorir/public_html/vinor/instance \
+  /home/vinorir/virtualenv/vinor/3.11/bin/python -m probot.run status
+```
+
+در خروجی باید `"configured": true` و `"token_source": "file"` (یا `"env"`) باشد. اگر هنوز فایل/env نگذاشته‌اید، `"token_source": "packaged"` یا `"data_config"` یعنی پشتیبان فعلی است.
+4. یک‌بار ربات را از نو بیاورید: `scripts/probot_cron.sh restart`
+5. بعد از اینکه پیام در بله رسید، توکن قدیم را در پنل بله باطل کنید. حذف توکن از فایل گیت در یک به‌روزرسانی جدا می‌آید و باید بعد از همین نصب انجام شود.
 
 ## اجرا
 
@@ -56,7 +76,7 @@ python -m probot.run            # اجرا در پیش‌زمینه
 python -m probot.run ensure     # اگر بالا نیست، در پس‌زمینه بالا بیاور
 python -m probot.run restart
 python -m probot.run stop
-python -m probot.run status     # JSON: configured / running / bale_state
+python -m probot.run status     # JSON: configured / token_source / running / bale_state  (توکن چاپ نمی‌شود)
 ```
 
 - قفل `flock` روی `instance/probot/.run.flock` نمی‌گذارد بیش از یک polling اجرا شود. بله برای polling دوم Conflict می‌دهد.

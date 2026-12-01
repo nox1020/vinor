@@ -5,6 +5,12 @@
 # "ensure" starts the bot if it is down, and also restarts it when the process
 # is alive but the heartbeat is stale (frozen event loop / dead polling).
 # "ensure" is a no-op when the bot is healthy or not configured.
+# Token load order (see probot/paths.py):
+#   env PROBOT_BALE_TOKEN / PROBOT_TOKEN / BALE_BOT_TOKEN
+#   or $INSTANCE_PATH/probot/bale_token  (untracked; survives cPanel git pull)
+#   or $INSTANCE_PATH/probot/configs.json
+#   or packaged probot/configs.json (temporary fallback)
+# This script exports INSTANCE_PATH so python -m probot.run sees the data-dir file.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PY="${VINOR_VENV_PYTHON:-/home/vinorir/virtualenv/vinor/3.11/bin/python}"

@@ -11,6 +11,8 @@ from .config import (
     expose_otp_in_dev,
     otp_digits,
     otp_ip_hourly_limit,
+    otp_lockout_failures,
+    otp_lockout_seconds,
     otp_phone_hourly_limit,
     otp_resend_cooldown_seconds,
     sms_otp_enabled,
@@ -22,6 +24,7 @@ from .errors import (
     OTP_DELIVERY_FAILED,
     OTP_INVALID,
     OTP_INVALID_PHONE,
+    OTP_LOCKED,
     OTP_PROVIDER_UNAVAILABLE,
     OTP_RATE_LIMITED,
 )
@@ -58,6 +61,34 @@ class OTPVerifyResult:
     error: str = ""
     phone: str = ""
     extra: dict = field(default_factory=dict)
+
+
+
+def _lockout_retry(phone: str, ip: str) -> int:
+    """Seconds left in a cumulative lockout, or 0 if not locked."""
+    import time
+
+    now = time.time()
+    since = now - otp_lockout_seconds()
+    threshold = otp_lockout_failures()
+    phone_n = store.count_rate_events(
+        "phone_verify_fail", hash_identifier(f"phone:{phone}"), since=since
+    )
+    if phone_n >= threshold:
+        return otp_lockout_seconds()
+    if ip_is_public(ip):
+        ip_n = store.count_rate_events(
+            "ip_verify_fail", hash_identifier(f"ip:{ip or 'unknown'}"), since=since
+        )
+        if ip_n >= threshold:
+            return otp_lockout_seconds()
+    return 0
+
+
+def _note_verify_failure(phone: str, ip: str) -> None:
+    store.record_rate_event("phone_verify_fail", hash_identifier(f"phone:{phone}"))
+    if ip_is_public(ip):
+        store.record_rate_event("ip_verify_fail", hash_identifier(f"ip:{ip or 'unknown'}"))
 
 
 def _rate_limited(phone: str, ip: str) -> tuple[bool, int]:
@@ -119,6 +150,11 @@ def request_otp(
 
     if not sms_otp_enabled():
         return OTPRequestResult(accepted=False, error=OTP_PROVIDER_UNAVAILABLE)
+
+    locked = _lockout_retry(mobile, ip)
+    if locked:
+        _log.warning("otp requested phone_hash=%s error=locked", hash_identifier(mobile))
+        return OTPRequestResult(accepted=False, error=OTP_LOCKED, retry_after=locked)
 
     limited, retry_after = _rate_limited(mobile, ip)
     if limited:
@@ -193,21 +229,40 @@ def resend_otp(
     )
 
 
-def verify_otp(*, phone: str, purpose: str, code: str, digits: int | None = None) -> OTPVerifyResult:
+def verify_otp(
+    *,
+    phone: str,
+    purpose: str,
+    code: str,
+    digits: int | None = None,
+    ip: str = "",
+) -> OTPVerifyResult:
     mobile = canonical_mobile(phone)
     if not is_canonical_mobile(mobile):
         return OTPVerifyResult(ok=False, error=OTP_INVALID_PHONE)
+
+    locked = _lockout_retry(mobile, ip)
+    if locked:
+        return OTPVerifyResult(ok=False, error=OTP_LOCKED, phone=mobile, extra={"retry_after": locked})
 
     expected_digits = digits if digits is not None else otp_digits()
     norm = canonical_otp_code(code, expected_digits)
     if not norm:
         status, _rec = store.consume_challenge(phone=mobile, purpose=purpose, code=str(code or "x"))
-        return OTPVerifyResult(ok=False, error=status if status != "ok" else OTP_INVALID)
+        _note_verify_failure(mobile, ip)
+        locked = _lockout_retry(mobile, ip)
+        err = OTP_LOCKED if locked else (status if status != "ok" else OTP_INVALID)
+        extra = {"retry_after": locked} if locked else {}
+        return OTPVerifyResult(ok=False, error=err, phone=mobile, extra=extra)
 
     status, rec = store.consume_challenge(phone=mobile, purpose=purpose, code=norm)
     if status == "ok":
         return OTPVerifyResult(ok=True, phone=mobile, extra={"challenge_id": (rec or {}).get("id")})
-    return OTPVerifyResult(ok=False, error=status or OTP_INVALID, phone=mobile)
+    _note_verify_failure(mobile, ip)
+    locked = _lockout_retry(mobile, ip)
+    err = OTP_LOCKED if locked else (status or OTP_INVALID)
+    extra = {"retry_after": locked} if locked else {}
+    return OTPVerifyResult(ok=False, error=err, phone=mobile, extra=extra)
 
 
 def partner_login_digits() -> int:
