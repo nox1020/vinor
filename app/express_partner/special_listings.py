@@ -81,20 +81,15 @@ def _uploads_folder() -> str:
 
 
 def _get_express_docs_dir() -> str:
-    docs_dir = os.path.join(current_app.instance_path, "data", "express_docs")
-    os.makedirs(docs_dir, exist_ok=True)
-    return docs_dir
+    from app.express_docs import express_docs_dir
+
+    return express_docs_dir()
 
 
 def _save_express_document(file, land_code: str) -> Optional[str]:
-    if not file or not getattr(file, "filename", None):
-        return None
-    docs_dir = _get_express_docs_dir()
-    timestamp = datetime.now().strftime("%Y%m%d%H%M%S%f")
-    filename = secure_filename(f"{land_code}_{timestamp}_{file.filename}")
-    file_path = os.path.join(docs_dir, filename)
-    file.save(file_path)
-    return filename
+    from app.express_docs import save_express_document
+
+    return save_express_document(file, land_code)
 
 
 class _JsonForm:
