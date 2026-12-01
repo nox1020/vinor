@@ -1,0 +1,5 @@
+{# نشان نوع سند — سبک کارت‌های فعلی #}
+{% set _label = listing_deed_label(land) if land is defined else '' %}
+{% if _label %}
+<span class="vinor-deed-badge inline-flex items-center rounded-md bg-black/55 px-1.5 py-0.5 text-[10px] font-semibold text-white backdrop-blur-sm {{ badge_class|default('') }}">{{ _label }}</span>
+{% endif %}

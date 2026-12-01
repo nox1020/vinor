@@ -110,6 +110,10 @@ def test_second_deal_for_the_same_sale_does_not_pay_again(app):
             {"phone": OWNER, "status": "approved", "total_income": 0},
             {"phone": MARKETER, "status": "approved", "total_income": 0},
         ])
+        from app.utils.storage import save_ads
+        save_ads([{"code": "9", "owner": OWNER, "is_express": True, "public": True, "title": "فایل",
+                   "images": ["a.jpg"], "deed_type": "other", "deed_type_source": "explicit",
+                   "express_documents": ["deed.pdf"], "deed_docs_review": "approved"}])
         save_express_commissions(rows)
         first, _detail = finalize_deal_payout(deal_id=7, owner_phone=OWNER)
         second, second_detail = finalize_deal_payout(deal_id=8, owner_phone=OWNER)
@@ -167,7 +171,7 @@ def test_admin_deal_approve_closes_the_visit_and_sends_sms(app, client, monkeypa
             {"phone": OWNER, "status": "approved", "total_income": 0},
             {"phone": MARKETER, "status": "approved", "total_income": 0},
         ])
-        save_ads([{"code": "9", "owner": OWNER, "is_express": True, "public": True, "title": "فایل"}])
+        save_ads([{"code": "9", "owner": OWNER, "is_express": True, "public": True, "title": "فایل", "images": ["a.jpg"], "deed_type": "other", "deed_type_source": "explicit", "express_documents": ["deed.pdf"], "deed_docs_review": "approved"}])
         save_express_commissions(rows)
         save_express_visit_requests([{
             "id": "visit-9",

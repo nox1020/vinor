@@ -4238,6 +4238,7 @@ def _express_listing_form_values(land: Optional[Dict[str, Any]] = None) -> Dict[
     docs = land.get('express_documents') or []
     if not isinstance(docs, list):
         docs = []
+    from app.listings.deed import deed_choice_for_form
     return {
         'title': land.get('title') or '',
         'location': land.get('location') or '',
@@ -4256,6 +4257,9 @@ def _express_listing_form_values(land: Optional[Dict[str, Any]] = None) -> Dict[
         'document_1': docs[0] if len(docs) > 0 else '',
         'document_2': docs[1] if len(docs) > 1 else '',
         'images': land.get('images') or [],
+        'deed_type': deed_choice_for_form(land),
+        'deed_share_pct': land.get('deed_share_pct') or '',
+        'deed_tracking_code': land.get('deed_tracking_code') or '',
         'payment_terms': land.get('payment_terms') or [],
         'expert_verified': land.get('expert_verified'),
     }
@@ -5146,6 +5150,33 @@ def express_commissions():
         item = admin_commission_row_dict(r)
         from app.express_partner.commissions_flow import commission_linked_to_active_withdrawal
         item['withdrawal_locked'] = commission_linked_to_active_withdrawal(r, withdrawals)
+        if item.get('is_deal') and item.get('land_code'):
+            from app.listings.deed import (
+                ensure_deed_fields,
+                deed_type_label,
+                listing_documents,
+                listing_review_status,
+                review_status_label,
+                admin_document_hrefs,
+                MOSHA,
+                parse_share_pct,
+                REVIEW_APPROVED,
+            )
+            from app.listings.service import get_listing
+            listing = get_listing(item['land_code']) or {}
+            ensure_deed_fields(listing)
+            item['deed_type'] = listing.get('deed_type') or ''
+            item['deed_type_label'] = deed_type_label(item['deed_type'])
+            share = parse_share_pct(listing.get('deed_share_pct')) if item['deed_type'] == MOSHA else None
+            item['deed_share_pct'] = share
+            item['deed_tracking_code'] = listing.get('deed_tracking_code') or ''
+            item['deed_docs_review'] = listing_review_status(listing)
+            item['deed_docs_review_label'] = review_status_label(item['deed_docs_review'])
+            item['deed_docs_review_note'] = listing.get('deed_docs_review_note') or ''
+            item['deed_documents'] = admin_document_hrefs(
+                listing_documents(listing), url_for=url_for
+            )
+            item['deed_docs_approved'] = item['deed_docs_review'] == REVIEW_APPROVED
         items.append(item)
 
     pending_count = sum(1 for x in items if x.get('status') == PENDING_STATUS)
@@ -5551,6 +5582,76 @@ def express_deals_missing_pending():
         intro='تصمیم فروش تأیید شده ولی ردیف pending معامله نیست. این فهرست فقط برای بازبینی است.',
         rows=approved_deals_missing_pending(),
     )
+
+
+
+@admin_bp.post('/express/commissions/<int:cid>/deed-docs')
+@login_required
+def express_commission_deed_docs(cid: int):
+    """تأیید یا رد مدارک آگهی مربوط به پورسانت فروش."""
+    action = (request.form.get('action') or '').strip().lower()
+    note = (request.form.get('note') or '').strip()
+    filter_hint = (request.form.get('filter') or 'pending').strip()
+    if action not in ('approve', 'reject'):
+        flash('عملیات مدارک نامعتبر است.', 'error')
+        return redirect(_express_commissions_redirect(filter_hint))
+    items = load_express_commissions() or []
+    row = None
+    for c in items:
+        try:
+            if int(c.get('id', 0) or 0) == int(cid):
+                row = c
+                break
+        except Exception:
+            continue
+    if not row:
+        flash('پورسانت پیدا نشد.', 'error')
+        return redirect(_express_commissions_redirect(filter_hint))
+    code = str(row.get('land_code') or '').strip()
+    if not code or code == 'referral':
+        flash('این ردیف به آگهی وصل نیست.', 'error')
+        return redirect(_express_commissions_redirect(filter_hint))
+    from app.listings.deed import set_docs_review, REVIEW_APPROVED, REVIEW_REJECTED, listing_documents
+    from app.listings.service import get_listing, load_listings, save_listings, code_key, listings_lock
+    # iso_z / utcnow are defined in this module
+    actor = (session.get('admin_username') or session.get('user') or 'admin')
+    if not listing_documents(get_listing(code) or {}):
+        flash('مدرکی برای این آگهی بارگذاری نشده است.', 'error')
+        return redirect(_express_commissions_redirect(filter_hint))
+    status = REVIEW_APPROVED if action == 'approve' else REVIEW_REJECTED
+    try:
+        with listings_lock():
+            lands = load_listings()
+            target = None
+            for land in lands:
+                if isinstance(land, dict) and code_key(land) == str(code):
+                    target = land
+                    break
+            if target is None:
+                flash('آگهی پیدا نشد.', 'error')
+                return redirect(_express_commissions_redirect(filter_hint))
+            set_docs_review(
+                target,
+                status,
+                note=note,
+                actor=str(actor),
+                when=iso_z(utcnow()),
+            )
+            save_listings(lands)
+    except Exception:
+        current_app.logger.exception('deed docs review failed cid=%s', cid)
+        flash('ثبت بررسی مدارک ناموفق بود.', 'error')
+        return redirect(_express_commissions_redirect(filter_hint))
+    _admin_audit(
+        'admin_deed_docs_review',
+        entity_type='listing',
+        entity_id=code,
+        land_code=code,
+        summary=f"Deed documents {status} for commission {cid}",
+        payload={'action': action, 'note': note, 'commission_id': cid},
+    )
+    flash('مدارک تأیید شد.' if action == 'approve' else 'مدارک رد شد.', 'success')
+    return redirect(_express_commissions_redirect(filter_hint))
 
 
 @admin_bp.post('/express/commissions/<int:cid>/approve')

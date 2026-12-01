@@ -117,6 +117,11 @@ def _seed(app, visits):
             "public": True,
             "source": "express",
             "price_total": 1_000_000,
+            "images": ["a.jpg"],
+            "deed_type": "other",
+            "deed_type_source": "explicit",
+            "express_documents": ["deed.pdf"],
+            "deed_docs_review": "approved",
         }])
         save_express_assignments([{
             "land_code": LAND,

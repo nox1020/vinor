@@ -58,6 +58,9 @@ def _private(code="4", owner=OWNER):
         "public": False,
         "owner_home": True,
         "price_total": 1_000_000,
+        "images": ["a.jpg"],
+        "deed_type": "other",
+        "deed_type_source": "explicit",
         "created_at": "2026-01-01T00:00:00Z",
         "extras": {
             "published_for_sale": False,
@@ -75,6 +78,11 @@ def _public(code="9"):
         "source": "express",
         "is_express": True,
         "public": True,
+        "images": ["a.jpg"],
+        "deed_type": "other",
+        "deed_type_source": "explicit",
+        "express_documents": ["deed.pdf"],
+        "deed_docs_review": "approved",
         "created_at": "2026-01-02T00:00:00Z",
         "extras": {},
     }

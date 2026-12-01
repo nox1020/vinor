@@ -227,6 +227,7 @@ def _build_partner_dashboard_lands(
     selected_cities: Optional[List[str]] = None,
     filter_tag: str = '',
     filter_cat: str = '',
+    filter_deed: str = '',
 ) -> tuple[List[Dict[str, Any]], int]:
     """لیست کارت‌های داشبورد همکار (همه فایل‌های اکسپرس + وضعیت تخصیص)."""
     from ..utils.dates import is_ad_expired
@@ -239,6 +240,7 @@ def _build_partner_dashboard_lands(
     q = (search_query or '').strip().lower()
     tag = (filter_tag or '').strip().lower()
     cat = (filter_cat or '').strip()
+    deed = (filter_deed or '').strip().lower()
 
     try:
         assignments = load_express_assignments() or []
@@ -362,6 +364,10 @@ def _build_partner_dashboard_lands(
             if str(ln.get('payment_method') or '').strip() == 'اقساطی'
             or 'قسط' in _land_text_blob(ln)
         ]
+
+    if deed:
+        from app.listings.deed import listing_matches_deed
+        display_lands = [ln for ln in display_lands if listing_matches_deed(ln, deed)]
 
     display_lands = _sort_by_created_at_desc(display_lands)
 
@@ -694,6 +700,13 @@ def _attach_commission_txn_labels(my_comms: List[Dict[str, Any]]) -> None:
             c['_txn_meta'] = ' · '.join(parts) if parts else code
         else:
             c['_txn_meta'] = code
+        from app.listings.deed import review_status_label, listing_review_status
+        if L:
+            c['deed_docs_review'] = listing_review_status(L)
+            c['deed_docs_review_label'] = review_status_label(c['deed_docs_review'])
+        else:
+            c['deed_docs_review'] = ''
+            c['deed_docs_review_label'] = ''
 
 
 def _invalidate_partner_session_cache() -> None:
@@ -5642,10 +5655,15 @@ def _dashboard_data_payload(me_phone, profile, has_pending_app, assigned_lands, 
             detail_url = url_for('express_partner.land_detail', code=code, _external=True)
         except Exception:
             detail_url = ''
+        from app.listings.deed import public_deed_payload
+        deed = public_deed_payload(land)
         lands_json.append({
             'code': code,
             'title': _text_field(land.get('title'), '—'),
             'price_total': int(land.get('price_total') or land.get('price') or 0),
+            'deed_type': deed.get('deed_type') or '',
+            'deed_type_label': deed.get('deed_type_label') or '',
+            'deed_share_pct': deed.get('deed_share_pct'),
             'commission_amount': int(land.get('_commission_amount') or 0),
             'commission_pct': land.get('_commission_pct'),
             'assignment_status': _text_field(land.get('_assignment_status'), 'active'),
@@ -5712,10 +5730,15 @@ def _public_lands_payload(limit=50):
             image_url = None
         images = land.get('images')
         image_count = len(images) if isinstance(images, list) else int(bool(image_url))
+        from app.listings.deed import public_deed_payload
+        deed = public_deed_payload(land)
         lands_json.append({
             'code': code,
             'title': str(land.get('title') or '—').strip(),
             'price_total': price_total,
+            'deed_type': deed.get('deed_type') or '',
+            'deed_type_label': deed.get('deed_type_label') or '',
+            'deed_share_pct': deed.get('deed_share_pct'),
             'commission_amount': 0,
             'commission_pct': None,
             'assignment_status': 'active',
@@ -6037,7 +6060,14 @@ def dashboard_data():
     has_pending_app = any(_norm_status(a.get('status')) in ('pending', 'under_review', 'waiting', 'review') for a in my_apps)
 
     is_approved = bool(profile and (profile.get("status") in ("approved", True)))
-    assigned_lands, expired_count = _build_partner_dashboard_lands(me_phone, is_approved)
+    assigned_lands, expired_count = _build_partner_dashboard_lands(
+        me_phone,
+        is_approved,
+        search_query=(request.args.get('q') or '').strip(),
+        filter_tag=(request.args.get('tag') or '').strip(),
+        filter_cat=(request.args.get('cat') or '').strip(),
+        filter_deed=(request.args.get('deed') or '').strip(),
+    )
     if len(assigned_lands) > DASHBOARD_INITIAL_CARD_LIMIT:
         assigned_lands, _ = _truncate_dashboard_lands(assigned_lands, DASHBOARD_INITIAL_CARD_LIMIT)
     my_comms = _commissions_for_phone(me_phone)

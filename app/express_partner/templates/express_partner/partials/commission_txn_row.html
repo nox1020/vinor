@@ -69,6 +69,9 @@
       {% endif %}
       {% if c.partial_paid_display %} · {{ c.partial_paid_display|toman }} واریز شده{% endif %}
     </p>
+    {% if c.deed_docs_review_label %}
+    <p class="mt-0.5 text-[11px] leading-snug text-amber-300/90">{{ c.deed_docs_review_label }}</p>
+    {% endif %}
     <div class="mt-1 flex items-center justify-between gap-2">
       {% if c.created_at %}
       <time class="commission-txn-row__date text-[11px] tabular-nums jalali-dt" datetime="{{ c.created_at }}" data-dt="{{ c.created_at }}"></time>

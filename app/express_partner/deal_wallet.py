@@ -363,6 +363,17 @@ def finalize_deal_payout(*, deal_id: Any, owner_phone: str) -> Tuple[Optional[st
         )
         if deal is None:
             return "not_found", {}
+        from .commissions_flow import commission_is_deal as _is_deal
+        if _is_deal(deal):
+            from app.listings.deed import assert_docs_approved_for_payout, DEAL_ERRORS
+            from app.listings.service import get_listing
+            listing = get_listing(str(deal.get("land_code") or ""))
+            docs_err = assert_docs_approved_for_payout(listing)
+            if docs_err:
+                message = DEAL_ERRORS.get(docs_err, "مدارک ملک برای پرداخت پورسانت تأیید نشده است.")
+                detail = {"message": message, "error_code": docs_err}
+                set_wallet_detail(detail)
+                return docs_err, detail
         snapshot = deepcopy(commissions)
         partners = storage.load_express_partners() or []
         if not isinstance(partners, list):

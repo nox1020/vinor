@@ -95,6 +95,11 @@ def _seed(app, *, funded: int):
             "public": True,
             "source": "express",
             "price_total": 5_000_000,
+            "images": ["a.jpg"],
+            "deed_type": "other",
+            "deed_type_source": "explicit",
+            "express_documents": ["deed.pdf"],
+            "deed_docs_review": "approved",
             "extras": {"express_commission_amount": COMMISSION},
         }])
         save_express_assignments([{

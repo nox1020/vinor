@@ -72,7 +72,7 @@ def _publish(phone=OWNER):
     from app.listings.service import create_listing, publish_listing
 
     _partners()
-    created = create_listing({"title": "ملک فروشی", "city": "کرج", "price_total": 2_000_000_000}, owner=phone)
+    created = create_listing({"title": "ملک فروشی", "city": "کرج", "price_total": 2_000_000_000, "images": ["a.jpg"], "deed_type": "other", "deed_type_source": "explicit", "express_documents": ["deed.pdf"], "deed_docs_review": "approved"}, owner=phone)
     code = str(created["code"])
     _fund(phone)
     _published, err, changed = publish_listing(phone, payment_method="نقدی", commission_pct=2, land_code=code)
@@ -234,6 +234,7 @@ def _special_form(code="", pct="2", price="2000000000", update=False):
     data = {
         "title": "زمین فروشی کرج شمالی", "location": "کرج", "city": "کرج", "size": "500",
         "price_total": price, "payment_method": "نقدی", "express_commission_pct": pct,
+        "deed_type": "other", "images": ["a.jpg"], "express_documents": ["deed.pdf"], "deed_docs_review": "approved",
     }
     if update:
         data.update({"update_existing": "1", "code": code})

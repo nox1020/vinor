@@ -134,7 +134,7 @@ def test_publish_shortfall_response_carries_signed_context(client, app):
 
     _partners()
     with app.app_context():
-        code = str(create_listing({"title": "ملک", "city": "کرج", "price_total": 1_000_000_000}, owner=OWNER)["code"])
+        code = str(create_listing({"title": "ملک", "city": "کرج", "price_total": 1_000_000_000, "images": ["a.jpg"], "deed_type": "other", "deed_type_source": "explicit"}, owner=OWNER)["code"])
     _login(client, OWNER)
     resp = client.post("/express/partner/api/my-property/publish",
                        json={"code": code, "payment_method": "نقدی", "commission_pct": 2})

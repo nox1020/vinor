@@ -129,6 +129,10 @@ def test_sale_consumes_hold_once_and_credits_marketer(app):
             {"phone": OWNER, "name": "مالک", "status": "approved", "total_income": 0},
             {"phone": MARKETER, "name": "بازاریاب", "status": "approved", "total_income": 0},
         ])
+        from app.utils.storage import save_ads
+        save_ads([{"code": "9", "owner": OWNER, "is_express": True, "public": True, "title": "فایل",
+                   "images": ["a.jpg"], "deed_type": "other", "deed_type_source": "explicit",
+                   "express_documents": ["deed.pdf"], "deed_docs_review": "approved"}])
         save_express_commissions(commissions)
         err, detail = finalize_deal_payout(deal_id=7, owner_phone=OWNER)
         assert err is None
@@ -176,7 +180,7 @@ def test_admin_approve_uses_the_hold(app, client, monkeypatch):
         ])
         save_express_commissions(commissions)
         from app.utils.storage import save_ads
-        save_ads([{"code": "9", "owner": OWNER, "is_express": True, "public": True, "title": "فایل"}])
+        save_ads([{"code": "9", "owner": OWNER, "is_express": True, "public": True, "title": "فایل", "images": ["a.jpg"], "deed_type": "other", "deed_type_source": "explicit", "express_documents": ["deed.pdf"], "deed_docs_review": "approved"}])
     with client.session_transaction() as sess:
         sess["logged_in"] = True
     resp = client.post("/admin/express/commissions/8/approve", data={"filter": "pending"})
@@ -253,6 +257,15 @@ def test_sale_cannot_spend_another_listings_hold(app):
         save_express_partners([
             {"phone": OWNER, "status": "approved", "total_income": 0},
             {"phone": MARKETER, "status": "approved", "total_income": 0},
+        ])
+        from app.utils.storage import save_ads
+        save_ads([
+            {"code": "9", "owner": OWNER, "is_express": True, "public": True, "title": "فایل",
+             "images": ["a.jpg"], "deed_type": "other", "deed_type_source": "explicit",
+             "express_documents": ["deed.pdf"], "deed_docs_review": "approved"},
+            {"code": "8", "owner": OWNER, "is_express": True, "public": True, "title": "فایل۲",
+             "images": ["a.jpg"], "deed_type": "other", "deed_type_source": "explicit",
+             "express_documents": ["deed.pdf"], "deed_docs_review": "approved"},
         ])
         save_express_commissions(commissions)
         err, detail = finalize_deal_payout(deal_id=9, owner_phone=OWNER)

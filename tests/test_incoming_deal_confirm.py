@@ -85,6 +85,11 @@ def _land():
         "public": True,
         "source": "express",
         "price_total": 2_000_000,
+        "images": ["a.jpg"],
+        "deed_type": "other",
+        "deed_type_source": "explicit",
+        "express_documents": ["deed.pdf"],
+        "deed_docs_review": "approved",
         "extras": {"previous_code": "89", "express_commission_pct": 2},
     }
 

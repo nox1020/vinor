@@ -434,6 +434,15 @@ def _listing_spec_rows(land: Dict[str, Any], *, is_divar: bool) -> list[dict[str
             or land.get("handover")
             or (str(land.get("delivery_days")) + " روز کاری"),
         )
+    from app.listings.deed import ensure_deed_fields, deed_type_label, MOSHA, parse_share_pct
+    ensure_deed_fields(land)
+    label = deed_type_label(land.get("deed_type"))
+    if label:
+        add("نوع سند", label)
+    if land.get("deed_type") == MOSHA:
+        share = parse_share_pct(land.get("deed_share_pct"))
+        if share is not None:
+            add("سهم مشاع", f"{share:g}٪")
     if land.get("docs_status"):
         add("وضعیت سند", land.get("docs_status"))
     if land.get("payment_method"):
@@ -617,6 +626,8 @@ def native_listing_detail_payload(
         is_mine = False
         published = False
         sale_flag = True
+    from app.listings.deed import public_deed_payload
+    deed = public_deed_payload(land)
     return {
         "call_phone": listing_call_phone(),
         "ok": True,
@@ -648,5 +659,8 @@ def native_listing_detail_payload(
         "owner_badge": (
             "منتشرشده" if is_mine and published else ("خصوصی" if is_mine else "")
         ),
+        "deed_type": deed.get("deed_type") or "",
+        "deed_type_label": deed.get("deed_type_label") or "",
+        "deed_share_pct": deed.get("deed_share_pct"),
         **_visit_booking_for_listing(code_out if source != "divar" else ""),
     }

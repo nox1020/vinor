@@ -49,7 +49,7 @@ def _publish(phone=OWNER, title="آگهی بایگانی"):
     from app.listings.service import create_listing, publish_listing
 
     created = create_listing(
-        {"title": title, "city": "کرج", "price_total": 2_000_000},
+        {"title": title, "city": "کرج", "price_total": 2_000_000, "images": ["a.jpg"], "deed_type": "other", "deed_type_source": "explicit"},
         owner=phone,
     )
     code = str(created["code"])

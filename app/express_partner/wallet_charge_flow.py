@@ -528,12 +528,16 @@ def feed_groups(rows: List[Dict[str, Any]], *, limit: int = 60) -> List[Dict[str
         if kind in ("hold", "release"):
             tone = "muted" if c.get("muted") else "amber"
         chip_label, chip_tone = c["chip"]
+        subtitle = str(c.get("subtitle") or "").strip()
+        review = str(row.get("deed_docs_review_label") or "").strip()
+        if review:
+            subtitle = f"{subtitle} · {review}" if subtitle else review
         item = {
             "id": row.get("id"),
             "kind": kind,
             "icon": spec["icon"],
             "title": c.get("title") or spec["title"],
-            "subtitle": c.get("subtitle") or "",
+            "subtitle": subtitle,
             "amount": c["amount"],
             "sign": sign,
             "amount_label": ("+" if sign == "+" else "−") + to_fa_digits(f"{c['amount']:,}".replace(",", "٬")),

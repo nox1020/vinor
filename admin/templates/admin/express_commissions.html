@@ -180,6 +180,56 @@
         {% endif %}
       </div>
 
+      {% if c.is_deal %}
+      <div class="rounded-lg border border-teal-200 dark:border-teal-900/50 bg-teal-50/70 dark:bg-teal-950/30 px-3 py-2.5 text-xs space-y-1.5 mb-3" data-deed-review>
+        <div class="flex justify-between gap-2">
+          <span class="text-gray-500 shrink-0">نوع سند</span>
+          <span class="text-gray-900 dark:text-white font-medium">{{ c.deed_type_label or '—' }}</span>
+        </div>
+        {% if c.deed_share_pct is not none %}
+        <div class="flex justify-between gap-2">
+          <span class="text-gray-500 shrink-0">سهم مشاع</span>
+          <span class="text-gray-900 dark:text-white tabular-nums">{{ c.deed_share_pct }}٪</span>
+        </div>
+        {% endif %}
+        {% if c.deed_tracking_code %}
+        <div class="flex justify-between gap-2">
+          <span class="text-gray-500 shrink-0">کد رهگیری</span>
+          <span class="text-gray-900 dark:text-white font-mono" dir="ltr">{{ c.deed_tracking_code }}</span>
+        </div>
+        {% endif %}
+        <div class="flex justify-between gap-2">
+          <span class="text-gray-500 shrink-0">مدارک</span>
+          <span class="text-gray-900 dark:text-white font-medium">{{ c.deed_docs_review_label or 'بارگذاری نشده' }}</span>
+        </div>
+        {% if c.deed_docs_review_note %}
+        <p class="text-[11px] text-gray-600 dark:text-gray-300 leading-relaxed">یادداشت: {{ c.deed_docs_review_note }}</p>
+        {% endif %}
+        {% if c.deed_documents %}
+        <ul class="space-y-1 pt-1">
+          {% for doc in c.deed_documents %}
+          <li>
+            <a href="{{ doc.href }}" class="text-teal-700 dark:text-teal-300 underline" target="_blank" rel="noopener">{{ doc.name }}</a>
+          </li>
+          {% endfor %}
+        </ul>
+        {% else %}
+        <p class="text-[11px] text-amber-700 dark:text-amber-300">هنوز مدرکی بارگذاری نشده است.</p>
+        {% endif %}
+        {% if c.deed_documents and not c.deed_docs_approved %}
+        <form method="post" action="{{ url_for('admin.express_commission_deed_docs', cid=c.id) }}" class="pt-2 space-y-2">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <input type="hidden" name="filter" value="{{ current_filter }}">
+          <input type="text" name="note" placeholder="یادداشت (اختیاری)" class="w-full rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 px-2 py-1.5 text-xs">
+          <div class="flex gap-2">
+            <button type="submit" name="action" value="approve" class="flex-1 rounded-lg bg-teal-600 hover:bg-teal-700 text-white px-3 py-2 text-xs font-semibold">تأیید مدارک</button>
+            <button type="submit" name="action" value="reject" class="flex-1 rounded-lg border border-red-200 dark:border-red-800 text-red-600 dark:text-red-400 px-3 py-2 text-xs font-medium">رد مدارک</button>
+          </div>
+        </form>
+        {% endif %}
+      </div>
+      {% endif %}
+
       {% if c.status_hint %}
       <p class="text-[11px] sm:text-xs mb-3 leading-relaxed
         {% if st == 'pending' %}text-amber-700 dark:text-amber-300
@@ -202,10 +252,14 @@
           <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
           <input type="hidden" name="filter" value="{{ current_filter }}">
           <button type="submit"
-                  class="w-full px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold">
+                  class="w-full px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed"
+                  {% if c.is_deal and not c.deed_docs_approved %}disabled title="ابتدا مدارک را تأیید کنید"{% endif %}>
             تأیید و افزودن به موجودی
           </button>
         </form>
+        {% if c.is_deal and not c.deed_docs_approved %}
+        <p class="w-full text-[11px] text-amber-700 dark:text-amber-300">تا تأیید مدارک، پرداخت پورسانت ممکن نیست.</p>
+        {% endif %}
         <form method="post" action="{{ url_for('admin.express_commission_reject', cid=c.id) }}" class="flex-1"
               onsubmit="return confirm('پورسانت رد شود؟ معامله و بازدید در صورت نیاز بازگردانده می‌شود.');">
           <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
