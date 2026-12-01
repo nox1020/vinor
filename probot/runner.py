@@ -18,7 +18,7 @@ import subprocess
 import sys
 import time
 
-from .paths import REPO_ROOT, data_dir, data_path, is_configured, seed_data_config
+from .paths import REPO_ROOT, data_dir, data_path, is_configured, seed_data_config, token_file, token_source
 from .runtime_guard import (
     HEARTBEAT_STALE_SEC,
     heartbeat_timestamp,
@@ -263,6 +263,8 @@ def status() -> int:
             hb_age = round(time.time() - ts, 1)
     info = {
         "configured": is_configured(),
+        "token_source": token_source(),
+        "token_file": token_file(),
         "running": running,
         "healthy": bool(running and not stale),
         "heartbeat_stale": stale,

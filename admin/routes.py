@@ -905,14 +905,14 @@ def login_required(view):
 # -----------------------------------------------------------------------------
 
 def _issue_admin_otp() -> bool:
-    from app.auth.otp.config import otp_digits
+    from app.auth.otp.config import admin_otp_digits
     from app.auth.otp.request_meta import client_ip, client_user_agent
     from app.auth.otp.service import PURPOSE_ADMIN, request_otp
 
     issued = request_otp(
         phone=ADMIN_LOGIN_OTP_PHONE,
         purpose=PURPOSE_ADMIN,
-        digits=otp_digits(),
+        digits=admin_otp_digits(),
         ip=client_ip(),
         user_agent=client_user_agent(),
     )
@@ -975,12 +975,7 @@ def login():
         )
 
     if request.method == 'GET':
-        if cooldown_seconds == 0:
-            if _issue_admin_otp():
-                cooldown_seconds = _admin_otp_cooldown_seconds()
-                flash('با اشتیاق منتظرتیم', 'info')
-            else:
-                flash('ارسال کد ممکن نشد. کمی بعد دوباره تلاش کنید.', 'danger')
+        # SMS only on an explicit POST (action=send). GET must never issue a code.
         return _render_login()
 
     if request.method == 'POST':
@@ -999,14 +994,17 @@ def login():
             return _render_login()
 
         if otp_code:
-            from app.auth.otp.config import otp_digits
+            from app.auth.otp.config import admin_otp_digits
+            from app.auth.otp.errors import OTP_LOCKED
+            from app.auth.otp.request_meta import client_ip
             from app.auth.otp.service import PURPOSE_ADMIN, verify_otp
 
             checked = verify_otp(
                 phone=ADMIN_LOGIN_OTP_PHONE,
                 purpose=PURPOSE_ADMIN,
                 code=otp_code,
-                digits=otp_digits(),
+                digits=admin_otp_digits(),
+                ip=client_ip(),
             )
             if checked.ok:
                 session['logged_in'] = True
@@ -1024,7 +1022,10 @@ def login():
                 flash('خوش آمدید؛ ورود موفق.', 'success')
                 return redirect(url_for('admin.dashboard'))
 
-            flash('کد ورود اشتباه است.', 'danger')
+            if checked.error == OTP_LOCKED:
+                flash('تعداد تلاش بیش از حد است. بعداً دوباره تلاش کنید.', 'danger')
+            else:
+                flash('کد ورود اشتباه است.', 'danger')
             return _render_login()
         flash('کد ورود را وارد کنید.', 'warning')
     return _render_login()

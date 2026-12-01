@@ -7,7 +7,7 @@
     $INSTANCE_PATH/probot      در غیر این صورت (همان instance وینور که deploy دست نمی‌زند)
     <repo>/instance/probot     اگر INSTANCE_PATH هم نباشد
 
-اگر فایل پوشهٔ داده موجود نباشد، مقدار پیش‌فرض بسته‌شده در probot/configs.json خوانده می‌شود.
+ترتیب بارگذاری توکن: متغیر محیطی (PROBOT_BALE_TOKEN یا PROBOT_TOKEN یا BALE_BOT_TOKEN)، سپس فایل بدون‌نسخهٔ instance/probot/bale_token (با git pull روی cPanel پاک نمی‌شود و هم maybe_autostart و هم scripts/probot_cron.sh با INSTANCE_PATH آن را می‌بینند)، سپس instance/probot/configs.json، و در آخر فایل بسته‌شدهٔ probot/configs.json به‌عنوان پشتیبان موقت.
 نوشتن همیشه روی فایل پوشهٔ داده است تا deploy فایل بسته‌شده را بازنویسی نکند و تنظیمات
 زمان اجرا از بین نرود. env بر هر دو فایل اولویت دارد.
 """
@@ -20,6 +20,10 @@ PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(PACKAGE_DIR)
 
 # کلید configs.json  ←  نام متغیر محیطی
+# Accepted names for the Bale bot token (first non-empty wins).
+TOKEN_ENV_NAMES = ("PROBOT_BALE_TOKEN", "PROBOT_TOKEN", "BALE_BOT_TOKEN")
+TOKEN_FILE_NAME = "bale_token"  # instance/probot/bale_token — untracked, survives git pull
+
 ENV_OVERRIDES = {
     "token": "PROBOT_BALE_TOKEN",
     "admin": "PROBOT_ADMIN_ID",
@@ -112,16 +116,81 @@ def seed_data_config() -> str:
     return dest
 
 
+def token_file() -> str:
+    """مسیر فایل محرمانهٔ یک‌خطی توکن (gitignored، ماندگار بعد از deploy)."""
+    return data_path(TOKEN_FILE_NAME)
+
+
+def _token_is_usable(value) -> bool:
+    tok = str(value or "").strip()
+    if not tok:
+        return False
+    upper = tok.upper()
+    if upper.startswith("YOUR_") or upper in {"CHANGE_ME", "PLACEHOLDER", "TODO"}:
+        return False
+    return True
+
+
+def read_token_file() -> str:
+    """خواندن توکن از instance/probot/bale_token بدون لو دادن مقدار."""
+    path = token_file()
+    try:
+        raw = open(path, "r", encoding="utf-8").read()
+    except OSError:
+        return ""
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" in line and line.split("=", 1)[0].strip().lower() in {"token", "bale_token", "probot_bale_token"}:
+            line = line.split("=", 1)[1].strip().strip(chr(34)+chr(39))
+        return line if _token_is_usable(line) else ""
+    return ""
+
+
+def _token_from_env() -> str:
+    for name in TOKEN_ENV_NAMES:
+        val = (os.environ.get(name) or "").strip()
+        if _token_is_usable(val):
+            return val
+    return ""
+
+
+def token_source(cfg: dict | None = None) -> str:
+    """منبع توکن را بدون برگرداندن خود توکن گزارش می‌کند: env|file|data_config|packaged|missing."""
+    if _token_from_env():
+        return "env"
+    if _token_is_usable(read_token_file()):
+        return "file"
+    data_cfg = _read_json_dict(config_file()) or {}
+    if _token_is_usable(data_cfg.get("token") or data_cfg.get("bale_token")):
+        return "data_config"
+    packed = _read_json_dict(packaged_config_file()) or {}
+    if _token_is_usable(packed.get("token") or packed.get("bale_token")):
+        return "packaged"
+    return "missing"
+
+
 def load_config() -> dict:
-    """پیش‌فرض‌ها + configs.json + env (env برنده است)."""
+    """پیش‌فرض‌ها + configs.json + فایل توکن + env (env برنده است)."""
     cfg = dict(DEFAULT_CONFIG)
     cfg.update(load_file_config())
     for key, env_name in ENV_OVERRIDES.items():
+        if key == "token":
+            continue  # handled below with aliases + secret file
         val = (os.environ.get(env_name) or "").strip()
         if val:
             cfg[key] = val
-    if not cfg.get("token") and cfg.get("bale_token"):
+    file_tok = read_token_file()
+    if _token_is_usable(file_tok):
+        cfg["token"] = file_tok
+    env_tok = _token_from_env()
+    if env_tok:
+        cfg["token"] = env_tok
+    if not _token_is_usable(cfg.get("token")) and _token_is_usable(cfg.get("bale_token")):
         cfg["token"] = cfg["bale_token"]
+    if not _token_is_usable(cfg.get("token")):
+        cfg["token"] = ""
     return cfg
 
 
