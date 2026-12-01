@@ -40,22 +40,15 @@ def _admin_audit(action: str, **kwargs) -> None:
 # -----------------------------------------------------------------------------
 def _get_express_docs_dir():
     """مسیر ذخیره مدارک اکسپرس"""
-    docs_dir = os.path.join(current_app.instance_path, 'data', 'express_docs')
-    os.makedirs(docs_dir, exist_ok=True)
-    return docs_dir
+    from app.express_docs import express_docs_dir
+
+    return express_docs_dir()
 
 def _save_express_document(file, land_code):
     """ذخیره مدارک اکسپرس"""
-    if not file or not file.filename:
-        return None
-    
-    docs_dir = _get_express_docs_dir()
-    # اضافه کردن timestamp برای جلوگیری از تداخل نام فایل
-    timestamp = datetime.now().strftime('%Y%m%d%H%M%S%f')
-    filename = secure_filename(f"{land_code}_{timestamp}_{file.filename}")
-    file_path = os.path.join(docs_dir, filename)
-    file.save(file_path)
-    return filename
+    from app.express_docs import save_express_document
+
+    return save_express_document(file, land_code)
 from app.api.push import _load_subs, _send_one
 from app.express_partner.partner_withdrawals import (
     admin_row_dict,
@@ -4550,13 +4543,10 @@ def toggle_express_sold(code):
 @admin_bp.route('/express-docs/<filename>')
 @login_required
 def serve_express_document(filename):
-    """سرو کردن مدارک اکسپرس"""
-    try:
-        docs_dir = _get_express_docs_dir()
-        return send_from_directory(docs_dir, filename)
-    except Exception as e:
-        current_app.logger.error(f"Error serving express document {filename}: {e}")
-        abort(404)
+    """مدارک آگهی برای ادمین واردشده؛ پیمایش مسیر و فایل نامعتبر 404."""
+    from app.express_docs import serve_express_document_or_404
+
+    return serve_express_document_or_404(filename)
 
 # -----------------------------------------------------------------------------
 # -----------------------------------------------------------------------------

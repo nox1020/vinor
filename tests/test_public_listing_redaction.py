@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -49,7 +50,9 @@ LAND = {
         "national_id": NATIONAL_ID,
         "express_commission_pct": 2,
     },
-    "created_at": "2026-11-01T00:00:00Z",
+    # Must stay inside the 30-day sale-publish window or the home carousel drops it.
+    "created_at": (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "sale_published_at": (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
 }
 
 APP_FIELDS = (

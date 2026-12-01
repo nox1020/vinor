@@ -1017,7 +1017,9 @@ def create_app() -> Flask:
             "/ai",  # Vinor AI برای کاربر عادی (مهمان با session مهمان)
         }
         # Public dynamic paths (prefix-based)
-        public_prefixes = ("/express/", "/uploads/", "/ai/", "/r/", "/property/")
+        # /express-docs/ itself enforces owner/admin and returns 404 otherwise
+        # (must not redirect guests to login — that would confirm the route).
+        public_prefixes = ("/express/", "/express-docs/", "/uploads/", "/ai/", "/r/", "/property/")
         if request.path.startswith(public_prefixes):
             if debug:
                 current_app.logger.debug("PASS (public-prefix): %s", request.path)

@@ -797,13 +797,10 @@ def uploaded_file(filename):
 
 @main_bp.route("/express-docs/<filename>")
 def serve_express_document(filename):
-    """سرو کردن مدارک اکسپرس برای کاربران"""
-    try:
-        docs_dir = os.path.join(current_app.instance_path, 'data', 'express_docs')
-        return send_from_directory(docs_dir, filename)
-    except Exception as e:
-        current_app.logger.error(f"Error serving express document {filename}: {e}")
-        abort(404)
+    """مدارک آگهی: فقط مالک فایل یا ادمین. دیگران 404 (وجود فایل فاش نمی‌شود)."""
+    from app.express_docs import serve_express_document_or_404
+
+    return serve_express_document_or_404(filename)
 
 @main_bp.route("/help", endpoint="help")
 def help_page():
