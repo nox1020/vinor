@@ -50,6 +50,7 @@
     if (state.area_min != null && state.area_min !== '') params.set('area_min', String(state.area_min));
     if (state.area_max != null && state.area_max !== '') params.set('area_max', String(state.area_max));
     if (state.sort && state.sort !== 'newest') params.set('sort', state.sort);
+    if (state.deed) params.set('deed', state.deed);
     var qs = params.toString();
     var url = window.location.pathname + (qs ? '?' + qs : '');
     try { history.replaceState(null, '', url); } catch (_) {}
@@ -100,6 +101,7 @@
       state.area_min = null;
       state.area_max = null;
       state.sort = 'newest';
+      state.deed = '';
       go();
     });
   });
@@ -114,6 +116,7 @@
         case 'district': state.districts = []; break;
         case 'price': state.price_min = null; state.price_max = null; break;
         case 'area': state.area_min = null; state.area_max = null; break;
+        case 'deed': state.deed = ''; break;
         default: return;
       }
       go();
@@ -167,7 +170,8 @@
     price: document.getElementById('vinorSheetPrice'),
     area: document.getElementById('vinorSheetArea'),
     district: document.getElementById('vinorSheetDistrict'),
-    sort: document.getElementById('vinorSheetSort')
+    sort: document.getElementById('vinorSheetSort'),
+    deed: document.getElementById('vinorSheetDeed')
   };
   var openName = '';
   function focusables(sheet) {
@@ -289,6 +293,9 @@
       } else if (kind === 'sort') {
         var on = root.querySelector('input[name="vnSearchSort"]:checked');
         state.sort = on ? on.value : 'newest';
+      } else if (kind === 'deed') {
+        var on = root.querySelector('input[name="vnSearchDeed"]:checked');
+        state.deed = on && on.value ? on.value : '';
       }
       go();
     });
@@ -300,6 +307,7 @@
       else if (kind === 'area') { state.area_min = null; state.area_max = null; }
       else if (kind === 'district') { state.districts = []; }
       else if (kind === 'sort') { state.sort = 'newest'; }
+      else if (kind === 'deed') { state.deed = ''; }
       go();
     });
   });

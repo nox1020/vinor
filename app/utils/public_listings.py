@@ -200,7 +200,7 @@ def public_listing_view(land: Any, *, cover: tuple[str, str, str] | None = None)
     """Allow-listed listing card. Drops owner phones, contact numbers, and private extras."""
     if not isinstance(land, dict):
         return {}
-    from app.listings.deed import ensure_deed_fields, public_deed_payload
+    from app.listings.deed import ensure_deed_fields, public_deed_payload, redact_document_fields
 
     land = ensure_deed_fields(dict(land))
     land.update(public_deed_payload(land))
@@ -226,4 +226,4 @@ def public_listing_view(land: Any, *, cover: tuple[str, str, str] | None = None)
             out["image_full"] = full
         if raw:
             out["image_raw"] = raw
-    return out
+    return redact_document_fields(out)

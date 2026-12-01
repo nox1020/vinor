@@ -371,6 +371,11 @@ def deed_options() -> List[Dict[str, str]]:
     return [{"value": code, "label": DEED_TYPE_LABELS[code]} for code in DEED_TYPES]
 
 
+def normalize_deed_filter(raw: Any) -> str:
+    """Valid deed query value, or '' if missing/invalid (treat as no filter)."""
+    return normalize_deed_code(raw) or ""
+
+
 def listing_matches_deed(land: Dict[str, Any] | None, want: Any) -> bool:
     code = normalize_deed_code(want)
     if not code:

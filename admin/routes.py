@@ -4459,6 +4459,23 @@ def edit_express_listing(code):
 
         apply_category_specs_from_form(land, form)
 
+        from app.listings.deed import (
+            apply_deed_from_form,
+            normalize_deed_code,
+            validate_for_public_publish,
+            PUBLISH_ERRORS,
+        )
+        apply_deed_from_form(land, form, explicit=True)
+        if not normalize_deed_code(form.get("deed_type")):
+            flash(PUBLISH_ERRORS["deed_type_required"], "error")
+            return _render_edit()
+        pub_err = validate_for_public_publish(
+            land, images=land.get("images"), require_explicit=True
+        )
+        if pub_err:
+            flash(PUBLISH_ERRORS.get(pub_err, pub_err), "error")
+            return _render_edit()
+
         save_ads(lands_list)
         flash('آگهی اکسپرس با موفقیت به‌روزرسانی شد.', 'success')
         return redirect(url_for('admin.express_listings'))

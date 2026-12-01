@@ -1,4 +1,4 @@
-{# شیت‌های فیلتر جستجو — قیمت، متراژ، محله، مرتب‌سازی. اعمال تا زدن «اعمال» روی لیست اثر ندارد. #}
+{# شیت‌های فیلتر جستجو — قیمت، متراژ، محله، مرتب‌سازی، نوع سند. اعمال تا زدن «اعمال» روی لیست اثر ندارد. #}
 <div id="vinorSheetPrice" class="vn-sheet" hidden role="dialog" aria-modal="true" aria-labelledby="vinorSheetPriceTitle">
   <div class="vn-sheet__scrim" data-sheet-close></div>
   <div class="vn-sheet__panel">
@@ -131,6 +131,44 @@
     <div class="vn-sheet__foot">
       <button type="button" class="vn-btn-primary" data-sheet-apply="sort">اعمال</button>
       <button type="button" class="vn-btn-text" data-sheet-clear="sort">پاک کردن</button>
+    </div>
+  </div>
+</div>
+
+<div id="vinorSheetDeed" class="vn-sheet" hidden role="dialog" aria-modal="true" aria-labelledby="vinorSheetDeedTitle">
+  <div class="vn-sheet__scrim" data-sheet-close></div>
+  <div class="vn-sheet__panel">
+    <div class="vn-sheet__head">
+      <h2 id="vinorSheetDeedTitle">نوع سند</h2>
+      <button type="button" class="vn-sheet__x" data-sheet-close aria-label="بستن">×</button>
+    </div>
+    <div class="vn-sheet__body">
+      <div class="vn-sheet__choices" role="radiogroup" aria-label="نوع سند">
+        <label class="vn-search-radio">
+          <input type="radio" name="vnSearchDeed" value=""{% if not search_query.deed %} checked{% endif %}>
+          <span>همه</span>
+        </label>
+        <label class="vn-search-radio">
+          <input type="radio" name="vnSearchDeed" value="single_deed"{% if search_query.deed == 'single_deed' %} checked{% endif %}>
+          <span>تک‌برگ</span>
+        </label>
+        <label class="vn-search-radio">
+          <input type="radio" name="vnSearchDeed" value="qolnameh"{% if search_query.deed == 'qolnameh' %} checked{% endif %}>
+          <span>قولنامه‌ای</span>
+        </label>
+        <label class="vn-search-radio">
+          <input type="radio" name="vnSearchDeed" value="mosha"{% if search_query.deed == 'mosha' %} checked{% endif %}>
+          <span>مشاع</span>
+        </label>
+        <label class="vn-search-radio">
+          <input type="radio" name="vnSearchDeed" value="other"{% if search_query.deed == 'other' %} checked{% endif %}>
+          <span>سایر</span>
+        </label>
+      </div>
+    </div>
+    <div class="vn-sheet__foot">
+      <button type="button" class="vn-btn-primary" data-sheet-apply="deed">اعمال</button>
+      <button type="button" class="vn-btn-text" data-sheet-clear="deed">پاک کردن</button>
     </div>
   </div>
 </div>

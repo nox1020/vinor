@@ -124,13 +124,20 @@ def express_search():
     """جستجوی زنده در فایل‌های اکسپرس (بهینه شده)"""
     try:
         query = request.args.get('q', '').strip().lower()
+        from app.listings.deed import (
+            listing_matches_deed,
+            normalize_deed_filter,
+            public_deed_payload,
+            redact_document_fields,
+        )
+        deed = normalize_deed_filter(request.args.get('deed'))
         
         # استفاده از کش بهینه شده
         express_lands = load_express_lands_cached() or []
         stats = get_lands_file_stats()
         # ETag را به پارامتر جستجو وابسته می‌کنیم
         base_etag = stats.get("etag") or 'W/"lands"'
-        etag = f'{base_etag}-search-{hash(query) & 0xffff:x}'
+        etag = f'{base_etag}-search-{hash((query, deed)) & 0xffff:x}'
         inm = request.headers.get("If-None-Match")
         if inm and etag and inm == etag:
             resp = make_response(("", 304))
@@ -150,6 +157,9 @@ def express_search():
                 ]).lower()
                 return all(term in search_text for term in search_terms)
             express_lands = [l for l in express_lands if _matches(l)]
+
+        if deed:
+            express_lands = [l for l in express_lands if listing_matches_deed(l, deed)]
         
         # کاهش حجم داده + افزودن لینک thumb/full برای کاور
         minimal_lands = []
@@ -157,7 +167,8 @@ def express_search():
             images = land.get('images', []) or []
             cover = images[0] if images else None
             thumb, full, raw = _cover_image_urls(cover)
-            minimal_lands.append({
+            deed_fields = public_deed_payload(land)
+            minimal_lands.append(redact_document_fields({
                 'code': land.get('code'),
                 'title': land.get('title'),
                 'location': land.get('location'),
@@ -165,8 +176,10 @@ def express_search():
                 'image_thumb': thumb,
                 'image_full': full,
                 'image_raw': raw,
-                'video': land.get('video')
-            })
+                'video': land.get('video'),
+                'deed_type': deed_fields.get('deed_type') or '',
+                'deed_type_label': deed_fields.get('deed_type_label') or '',
+            }))
         
         response = make_response(jsonify({
             'success': True,
