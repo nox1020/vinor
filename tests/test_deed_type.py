@@ -46,7 +46,7 @@ def test_legacy_mapping_table():
         "تک برگ": SINGLE_DEED,
         "تک‌برگ": SINGLE_DEED,
         "تکبرگ": SINGLE_DEED,
-        "سند مادر": SINGLE_DEED,
+        "سند مادر": OTHER,
         "قولنامه": QOLNAMEH,
         "قولنامه‌ای": QOLNAMEH,
         "بنچاق": QOLNAMEH,
@@ -67,6 +67,23 @@ def test_legacy_mapping_table():
 
     # مقدار فرم ادمین
     assert infer_deed_from_listing({"document_type": "بنچاق"})[0] == QOLNAMEH
+
+
+def test_legacy_sand_madar_maps_to_other():
+    """مصوب VIN-9: برچسب میراثی «سند مادر» باید به «سایر» برود، نه تک‌برگ."""
+    from app.listings.deed import (
+        map_legacy_deed_value,
+        infer_deed_from_listing,
+        deed_choice_for_form,
+        OTHER,
+        SOURCE_MAPPED,
+    )
+
+    assert map_legacy_deed_value("سند مادر") == OTHER
+    mapped, src = infer_deed_from_listing({"docs_status": "سند مادر"})
+    assert mapped == OTHER and src == SOURCE_MAPPED
+    assert deed_choice_for_form({"docs_status": "سند مادر"}) == OTHER
+    assert infer_deed_from_listing({"document_type": "سند مادر"})[0] == OTHER
 
 
 def _fund(app, phone=OWNER, amount=500_000_000):
