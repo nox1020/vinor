@@ -1,0 +1,636 @@
+# -*- coding: utf-8 -*-
+"""مقاوم‌سازی 1probot در برابر دیپلوی و ری‌استارت (offset ماندگار، خاموشی تمیز، نگهبان کران، healthz)."""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import random
+import signal
+import subprocess
+import sys
+import time
+
+import pytest
+
+from probot.polling import Backoff, DurablePoller, PollStatus, classify_error
+from probot.state_store import StateStore, atomic_write_json, read_json
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PY = sys.executable
+
+
+# --------------------------------------------------------------------------- fakes
+class Upd:
+    def __init__(self, uid: int):
+        self.update_id = uid
+
+    def to_dict(self):
+        return {"update_id": self.update_id}
+
+
+class NetErr(Exception):
+    kind = "network"
+
+
+class AuthErr(Exception):
+    kind = "unauthorized"
+
+
+class FakeBot:
+    """getUpdates با معنای offset؛ می‌تواند offset را نادیده بگیرد (تحویل تکراری)."""
+
+    def __init__(self, ids, *, ignore_offset=False, errors=None):
+        self.ids = list(ids)
+        self.ignore_offset = ignore_offset
+        self.errors = list(errors or [])
+        self.offsets = []
+
+    async def get_updates(self, offset=None, timeout=0, allowed_updates=None):
+        self.offsets.append(offset)
+        if self.errors:
+            raise self.errors.pop(0)
+        await asyncio.sleep(0)
+        if offset is not None and not self.ignore_offset:
+            self.ids = [i for i in self.ids if i >= offset]
+        if not self.ids:
+            await asyncio.sleep(0.01)
+        return [Upd(i) for i in self.ids[:5]]
+
+
+class Crash(BaseException):
+    """شبیه SIGKILL وسط پردازش: هیچ کد cleanup اجرا نمی‌شود."""
+
+
+def _poller(store, status, bot, handler, stop, **kw):
+    kw.setdefault("backoff", Backoff(base=0.001, cap=0.002, rng=random.Random(1)))
+    return DurablePoller(
+        bot=bot,
+        process_update=handler,
+        store=store,
+        status=status,
+        stop_event=stop,
+        decode=lambda d: Upd(int(d["update_id"])),
+        encode=lambda u: u.to_dict(),
+        long_poll_timeout=0,
+        **kw,
+    )
+
+
+async def _run_until(poller, cond, limit=5.0):
+    task = asyncio.ensure_future(poller.run())
+    end = time.monotonic() + limit
+    while time.monotonic() < end and not cond():
+        if task.done():
+            break
+        await asyncio.sleep(0.005)
+    poller.stop_event.set()
+    try:
+        await asyncio.wait_for(task, 2)
+    except BaseException as exc:  # Crash بالا می‌آید
+        return exc
+    return None
+
+
+# ---------------------------------------------------------------- 1) offset / dedupe
+def test_restart_mid_processing_no_loss_no_duplicate(tmp_path):
+    store = StateStore(str(tmp_path / "s.db"))
+    status = PollStatus(str(tmp_path))
+    bot = FakeBot(range(100, 120))
+    completed = []
+    crash_at = {107}
+
+    async def handler(upd):
+        if upd.update_id in crash_at:
+            crash_at.discard(upd.update_id)
+            raise Crash()  # پروسه وسط پردازش 107 مرد
+        completed.append(upd.update_id)
+
+    async def scenario():
+        exc = await _run_until(_poller(store, status, bot, handler, asyncio.Event()), lambda: False, 2)
+        assert isinstance(exc, Crash)
+        assert store.get_offset() == 107  # فقط تا آخرین پیام تمام‌شده جلو رفته
+        # «ری‌استارت»: همان دیتابیس، poller تازه
+        await _run_until(
+            _poller(store, PollStatus(str(tmp_path)), bot, handler, asyncio.Event()),
+            lambda: len(completed) >= 20,
+        )
+
+    asyncio.run(scenario())
+    assert completed == list(range(100, 120))
+    assert store.get_offset() == 120
+    assert store.last_update_id() == 119
+    assert store.pending() == []
+
+
+def test_server_redelivery_is_not_processed_twice(tmp_path):
+    store = StateStore(str(tmp_path / "s.db"))
+    bot = FakeBot([1, 2, 3], ignore_offset=True)  # سرور offset را نادیده می‌گیرد
+    seen = []
+
+    async def handler(upd):
+        seen.append(upd.update_id)
+
+    async def scenario():
+        await _run_until(
+            _poller(store, PollStatus(str(tmp_path)), bot, handler, asyncio.Event()),
+            lambda: len(bot.offsets) >= 6,
+        )
+
+    asyncio.run(scenario())
+    assert seen == [1, 2, 3]
+    assert store.get_offset() == 4
+
+
+def test_journal_survives_server_that_deletes_on_delivery(tmp_path):
+    store = StateStore(str(tmp_path / "s.db"))
+    store.journal([(41, json.dumps({"update_id": 41})), (42, json.dumps({"update_id": 42}))])
+    bot = FakeBot([])  # سرور دیگر چیزی ندارد
+    seen = []
+
+    async def handler(upd):
+        seen.append(upd.update_id)
+
+    asyncio.run(_run_until(
+        _poller(store, PollStatus(str(tmp_path)), bot, handler, asyncio.Event()),
+        lambda: len(seen) >= 2,
+    ))
+    assert seen == [41, 42]
+    assert bot.offsets[0] == 43  # بعد از تخلیهٔ ژورنال از offset درست ادامه می‌دهد
+
+
+def test_poison_update_is_skipped_after_max_attempts(tmp_path):
+    store = StateStore(str(tmp_path / "s.db"))
+    seen = []
+
+    async def handler(upd):
+        if upd.update_id == 5:
+            raise Crash()
+        seen.append(upd.update_id)
+
+    for _ in range(3):
+        exc = asyncio.run(_run_until(
+            _poller(store, PollStatus(str(tmp_path)), FakeBot([5, 6]), handler, asyncio.Event(), max_attempts=3),
+            lambda: False, 1,
+        ))
+        assert isinstance(exc, Crash)
+    asyncio.run(_run_until(
+        _poller(store, PollStatus(str(tmp_path)), FakeBot([5, 6]), handler, asyncio.Event(), max_attempts=3),
+        lambda: 6 in seen,
+    ))
+    assert seen == [6]
+    assert store.get_offset() == 7
+
+
+def test_processed_set_is_bounded(tmp_path):
+    store = StateStore(str(tmp_path / "s.db"), keep=50)
+    for uid in range(1, 201):
+        store.complete(uid)
+    assert store.processed_count() == 50
+    assert store.is_processed(200) and not store.is_processed(10)
+    assert store.get_offset() == 201
+
+
+# ------------------------------------------------------------------ 2) SIGTERM path
+def test_stop_event_finishes_current_update_and_saves_offset(tmp_path):
+    store = StateStore(str(tmp_path / "s.db"))
+    stop = asyncio.Event()
+    seen = []
+
+    async def handler(upd):
+        if upd.update_id == 3:
+            stop.set()  # SIGTERM وسط پردازش ۳
+            await asyncio.sleep(0.05)
+        seen.append(upd.update_id)
+
+    asyncio.run(_run_until(_poller(store, PollStatus(str(tmp_path)), FakeBot([1, 2, 3, 4, 5]), handler, stop), lambda: False, 2))
+    assert seen == [1, 2, 3]  # کار جاری تمام شد، کار تازه شروع نشد
+    assert store.get_offset() == 4
+    assert [u for u, _ in store.pending()] == [4, 5]
+
+
+def test_stop_interrupts_long_poll_quickly(tmp_path):
+    store = StateStore(str(tmp_path / "s.db"))
+
+    class SlowBot(FakeBot):
+        async def get_updates(self, **kw):
+            await asyncio.sleep(30)
+            return []
+
+    async def scenario():
+        stop = asyncio.Event()
+        p = _poller(store, PollStatus(str(tmp_path)), SlowBot([]), lambda u: None, stop)
+        task = asyncio.ensure_future(p.run())
+        await asyncio.sleep(0.05)
+        t0 = time.monotonic()
+        stop.set()
+        await asyncio.wait_for(task, 2)
+        return time.monotonic() - t0
+
+    assert asyncio.run(scenario()) < 0.5
+
+
+# ------------------------------------------------------------------ 3) backoff
+def test_backoff_is_exponential_with_jitter_and_capped():
+    b = Backoff(base=1.0, cap=60.0, rng=random.Random(7))
+    delays = [b.next_delay() for _ in range(10)]
+    for i, d in enumerate(delays):
+        ceiling = min(60.0, 2 ** i)
+        assert ceiling / 2 <= d <= ceiling
+    assert max(delays) <= 60.0
+    assert len({round(d, 6) for d in delays}) == len(delays)  # jitter
+    b.reset()
+    assert b.next_delay() <= 1.0
+
+
+def test_network_and_401_errors_retry_without_crash(tmp_path):
+    store = StateStore(str(tmp_path / "s.db"))
+    status = PollStatus(str(tmp_path))
+    errors = [NetErr("boom"), NetErr("boom"), AuthErr("401 Unauthorized")]
+    bot = FakeBot([10], errors=errors)
+    seen = []
+    snapshots = []
+
+    async def handler(upd):
+        seen.append(upd.update_id)
+
+    p = _poller(store, status, bot, handler, asyncio.Event())
+    orig_failed = status.failed
+
+    def spy(kind):
+        orig_failed(kind)
+        snapshots.append((kind, read_json(status.path)["auth"]))
+
+    status.failed = spy
+    asyncio.run(_run_until(p, lambda: seen == [10]))
+    assert seen == [10]
+    assert [k for k, _ in snapshots] == ["network", "network", "unauthorized"]
+    assert snapshots[-1][1] == "unauthorized"  # 401 روشن در status
+    final = read_json(status.path)
+    assert final["auth"] == "ok" and final["consecutive_failures"] == 0
+    assert isinstance(final["last_poll_ok_ts"], float)
+    assert "token" not in json.dumps(final)
+
+
+def test_classify_error_for_telegram_errors():
+    tg = pytest.importorskip("telegram.error")
+    assert classify_error(tg.InvalidToken()) == "unauthorized"
+    assert classify_error(tg.Conflict("x")) == "conflict"
+    assert classify_error(tg.TimedOut()) == "network"
+    assert classify_error(tg.NetworkError("httpx.ConnectError")) == "network"
+    assert classify_error(ValueError("x")) == "error"
+
+
+def test_atomic_write_json_leaves_no_tmp(tmp_path):
+    path = str(tmp_path / "x.json")
+    atomic_write_json(path, {"a": 1})
+    atomic_write_json(path, {"a": 2})
+    assert read_json(path) == {"a": 2}
+    assert [p for p in os.listdir(tmp_path) if p.endswith(".tmp")] == []
+
+
+# ------------------------------------------------------------ runner: locks & pids
+@pytest.fixture
+def pdata(tmp_path, monkeypatch):
+    data = tmp_path / "probot_data"
+    data.mkdir()
+    # بدون توکن بسته‌شده: configs.json پوشهٔ داده از قبل هست
+    (data / "configs.json").write_text(json.dumps({"admin": 777}), encoding="utf-8")
+    for name in ("PROBOT_BALE_TOKEN", "PROBOT_TOKEN", "BALE_BOT_TOKEN", "PROBOT_ENABLED"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("PROBOT_DATA_DIR", str(data))
+    monkeypatch.setenv("PROBOT_AUTOSTART", "0")
+    return data
+
+
+def _dead_pid() -> int:
+    p = subprocess.Popen([PY, "-c", "pass"])
+    p.wait()
+    return p.pid
+
+
+def test_stale_pid_and_bot_lock_are_cleaned(pdata):
+    from probot import runner
+
+    dead = _dead_pid()
+    (pdata / ".run.pid").write_text(str(dead))
+    (pdata / ".bot.lock").write_text(str(dead))
+    (pdata / ".run.flock").write_text(str(dead))
+    assert runner.is_running() is False
+    assert runner.owner_pid() == 0
+    assert sorted(runner.cleanup_stale()) == [".bot.lock", ".run.pid"]
+    assert not (pdata / ".run.pid").exists()
+
+
+def test_stale_cleanup_never_touches_a_held_lock(pdata):
+    fcntl = pytest.importorskip("fcntl")
+    from probot import runner
+
+    (pdata / ".run.pid").write_text(str(_dead_pid()))
+    fd = os.open(str(pdata / ".run.flock"), os.O_RDWR | os.O_CREAT)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert runner.cleanup_stale() == []
+        assert (pdata / ".run.pid").exists()
+    finally:
+        os.close(fd)
+
+
+_HUNG = r"""
+import fcntl, os, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT)
+fcntl.flock(fd, fcntl.LOCK_EX)
+os.ftruncate(fd, 0); os.write(fd, str(os.getpid()).encode())
+open(sys.argv[2], "w").write(str(os.getpid()))
+print("ready", flush=True)
+while True:
+    time.sleep(1)
+"""
+
+
+def _start_hung(pdata):
+    # cmdline شامل «probot.run» است تا stop آن را مال خودش بداند
+    proc = subprocess.Popen(
+        [PY, "-c", _HUNG, str(pdata / ".run.flock"), str(pdata / ".run.pid"), "probot.run"],
+        stdout=subprocess.PIPE, start_new_session=True,
+    )
+    assert proc.stdout.readline().strip() == b"ready"
+    return proc
+
+
+def test_stop_escalates_to_sigkill_after_short_timeout(pdata, monkeypatch):
+    from probot import runner
+
+    monkeypatch.setenv("PROBOT_STOP_TIMEOUT_SEC", "1")
+    proc = _start_hung(pdata)
+    try:
+        assert runner.is_running()
+        t0 = time.monotonic()
+        assert runner.stop() == 0
+        took = time.monotonic() - t0
+        assert 0.9 <= took < 4.0
+        assert proc.wait(2) == -signal.SIGKILL
+        assert runner.is_running() is False
+        assert not (pdata / ".run.pid").exists()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+
+def test_stop_timeout_default_is_five_seconds(monkeypatch):
+    from probot import runner
+
+    monkeypatch.delenv("PROBOT_STOP_TIMEOUT_SEC", raising=False)
+    assert runner.stop_timeout() == 5.0
+    monkeypatch.setenv("PROBOT_STOP_TIMEOUT_SEC", "2.5")
+    assert runner.stop_timeout() == 2.5
+    monkeypatch.setenv("PROBOT_STOP_TIMEOUT_SEC", "999")
+    assert runner.stop_timeout() == 30.0
+
+
+def test_python_executable_never_returns_lswsgi(tmp_path, monkeypatch):
+    from probot import runner
+
+    fake_prefix = tmp_path / "venv"
+    (fake_prefix / "bin").mkdir(parents=True)
+    lsw = fake_prefix / "bin" / "lswsgi"
+    lsw.write_text("#!/bin/sh\n")
+    lsw.chmod(0o755)
+    py = fake_prefix / "bin" / "python3"
+    py.write_text("#!/bin/sh\n")
+    py.chmod(0o755)
+    for n in ("PROBOT_PYTHON", "VINOR_VENV_PYTHON", "VIRTUAL_ENV"):
+        monkeypatch.delenv(n, raising=False)
+    monkeypatch.setattr(sys, "executable", str(lsw))
+    monkeypatch.setattr(sys, "prefix", str(fake_prefix))
+    assert runner.python_executable() == str(py)
+    # env که به چیزی غیر از پایتون اشاره کند نادیده گرفته می‌شود
+    monkeypatch.setenv("PROBOT_PYTHON", str(lsw))
+    assert runner.python_executable() == str(py)
+    py.unlink()
+    monkeypatch.setattr(sys, "base_prefix", str(tmp_path / "nothing"))
+    monkeypatch.setattr(sys, "_base_executable", str(lsw), raising=False)
+    assert runner.python_executable() is None
+
+
+def test_maybe_autostart_logs_instead_of_swallowing(pdata, monkeypatch, caplog):
+    from probot import runner
+
+    monkeypatch.setenv("PROBOT_AUTOSTART", "1")
+    monkeypatch.setenv("PROBOT_BALE_TOKEN", "111:env-token")
+    monkeypatch.setattr(runner, "_last_autostart_check", 0.0)
+    monkeypatch.setattr(runner, "_last_autostart_error_log", 0.0)
+
+    def boom():
+        raise RuntimeError("spawn failed")
+
+    monkeypatch.setattr(runner, "spawn_detached", boom)
+    with caplog.at_level("WARNING", logger="probot.runner"):
+        runner.maybe_autostart()
+    assert "probot autostart failed: RuntimeError" in caplog.text
+    assert "111:env-token" not in caplog.text
+
+
+# ------------------------------------------------------------------ cron install
+def _fake_crontab(tmp_path, *, initial=None, missing_ok=True):
+    store = tmp_path / "crontab.txt"
+    if initial is not None:
+        store.write_text(initial)
+    script = tmp_path / "crontab"
+    script.write_text(
+        "#!/bin/sh\n"
+        f'F="{store}"\n'
+        'if [ "$1" = "-l" ]; then\n'
+        '  if [ -f "$F" ]; then cat "$F"; exit 0; fi\n'
+        '  echo "no crontab for user" >&2; exit 1\n'
+        "fi\n"
+        'if [ "$1" = "-" ]; then cat > "$F"; exit 0; fi\n'
+        "exit 2\n"
+    )
+    script.chmod(0o755)
+    return str(script), store
+
+
+def test_cron_install_is_idempotent_and_keeps_other_lines(tmp_path, monkeypatch):
+    from probot import cron
+
+    monkeypatch.delenv("PROBOT_CRON_AUTOINSTALL", raising=False)
+    other = "0 3 * * * /usr/bin/backup.sh\nMAILTO=\"\"\n"
+    cmd, store = _fake_crontab(tmp_path, initial=other)
+    data = str(tmp_path / "d")
+    os.makedirs(data)
+    assert cron.install("/srv/vinor", data, crontab_cmd=cmd) == "installed"
+    assert cron.install("/srv/vinor", data, crontab_cmd=cmd) == "unchanged"
+    text = store.read_text()
+    assert text.count(cron.MARKER) == 1
+    assert "0 3 * * * /usr/bin/backup.sh" in text and 'MAILTO=""' in text
+    assert "/srv/vinor/scripts/probot_cron.sh ensure" in text
+    # مسیر عوض شد (مخزن جابه‌جا شد): همان یک خط به‌روز می‌شود
+    assert cron.install("/srv/vinor2", data, crontab_cmd=cmd) == "installed"
+    text = store.read_text()
+    assert text.count(cron.MARKER) == 1 and "/srv/vinor2/" in text and "/srv/vinor/" not in text
+    assert cron.cron_installed(data)
+
+
+def test_cron_install_empty_crontab_and_manual_line(tmp_path, monkeypatch):
+    from probot import cron
+
+    monkeypatch.delenv("PROBOT_CRON_AUTOINSTALL", raising=False)
+    cmd, store = _fake_crontab(tmp_path)  # «no crontab for user»
+    data = str(tmp_path / "d")
+    os.makedirs(data)
+    assert cron.install("/srv/vinor", data, crontab_cmd=cmd) == "installed"
+    assert store.read_text().count(cron.MARKER) == 1
+    manual = "*/5 * * * * /bin/bash /home/x/vinor/scripts/probot_cron.sh >/dev/null 2>&1\n"
+    store.write_text(manual)
+    assert cron.install("/srv/vinor", data, crontab_cmd=cmd) == "manual"
+    assert store.read_text() == manual  # دو نگهبان نمی‌سازد
+
+
+def test_cron_install_unavailable_disabled_and_failing(tmp_path, monkeypatch):
+    from probot import cron
+
+    data = str(tmp_path / "d")
+    os.makedirs(data)
+    monkeypatch.setenv("PROBOT_CRON_AUTOINSTALL", "0")
+    assert cron.install("/srv/vinor", data, crontab_cmd="/nonexistent") == "disabled"
+    monkeypatch.delenv("PROBOT_CRON_AUTOINSTALL")
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    monkeypatch.delenv("PROBOT_CRONTAB_BIN", raising=False)
+    assert cron.install("/srv/vinor", data) == "unavailable"
+    bad = tmp_path / "badcron"
+    bad.write_text("#!/bin/sh\necho 'permission denied' >&2\nexit 1\n")
+    bad.chmod(0o755)
+    assert cron.install("/srv/vinor", data, crontab_cmd=str(bad)) == "failed"
+    hang = tmp_path / "hangcron"
+    hang.write_text("#!/bin/sh\nsleep 30\n")
+    hang.chmod(0o755)
+    t0 = time.monotonic()
+    assert cron.install("/srv/vinor", data, crontab_cmd=str(hang), timeout=0.5) == "failed"
+    assert time.monotonic() - t0 < 3
+    assert cron.cron_installed(data) is False
+
+
+# ------------------------------------------------------------------ healthz
+HEALTH_KEYS = {
+    "running", "healthy", "heartbeat_age_sec", "token_source",
+    "bale_auth", "last_poll_age_sec", "cron_installed",
+}
+
+
+def test_healthz_has_only_safe_fields_and_rate_limit(pdata, tmp_path, monkeypatch):
+    fcntl = pytest.importorskip("fcntl")
+    from flask import Flask
+
+    from probot import web_app
+    from probot.runtime_guard import write_heartbeat
+
+    secret = "999888:SUPER-SECRET-TOKEN-VALUE"
+    monkeypatch.setenv("PROBOT_BALE_TOKEN", secret)
+    write_heartbeat(str(pdata), pid=424242, state="ok")
+    atomic_write_json(str(pdata / "poll_status.json"), {
+        "auth": "ok", "last_poll_ok_ts": time.time() - 3, "last_update_id": 5551234,
+        "pid": 424242, "detail": secret,
+    })
+    fd = os.open(str(pdata / ".run.flock"), os.O_RDWR | os.O_CREAT)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        app = Flask(__name__)
+        app.register_blueprint(web_app.bp)
+        monkeypatch.setattr(web_app, "_HEALTHZ_HITS", {})
+        monkeypatch.setattr(web_app, "_HEALTHZ_CACHE", {"ts": 0.0, "body": None})
+        client = app.test_client()
+        resp = client.get("/probot/healthz", environ_base={"REMOTE_ADDR": "198.51.100.7"})
+        assert resp.status_code == 200
+        body = resp.get_json()
+        assert set(body) == HEALTH_KEYS
+        assert body["running"] is True and body["healthy"] is True
+        assert body["token_source"] == "env" and body["bale_auth"] == "ok"
+        raw = resp.get_data(as_text=True)
+        for leak in (secret, "SUPER-SECRET", "424242", "5551234", str(pdata), "/"):
+            assert leak not in raw
+        assert resp.headers["Cache-Control"] == "no-store"
+        for _ in range(29):
+            client.get("/probot/healthz", environ_base={"REMOTE_ADDR": "198.51.100.7"})
+        limited = client.get("/probot/healthz", environ_base={"REMOTE_ADDR": "198.51.100.7"})
+        assert limited.status_code == 429
+        other = client.get("/probot/healthz", environ_base={"REMOTE_ADDR": "198.51.100.8"})
+        assert other.status_code == 200
+    finally:
+        os.close(fd)
+
+
+def test_healthz_unauthorized_and_unconfigured(pdata, monkeypatch):
+    from flask import Flask
+
+    from probot import web_app
+
+    monkeypatch.setenv("PROBOT_ENABLED", "0")  # پنل غیرفعال، ولی healthz جواب می‌دهد
+    atomic_write_json(str(pdata / "poll_status.json"), {"auth": "unauthorized"})
+    app = Flask(__name__)
+    app.register_blueprint(web_app.bp)
+    monkeypatch.setattr(web_app, "_HEALTHZ_HITS", {})
+    monkeypatch.setattr(web_app, "_HEALTHZ_CACHE", {"ts": 0.0, "body": None})
+    body = app.test_client().get("/probot/healthz").get_json()
+    assert set(body) == HEALTH_KEYS
+    assert body["bale_auth"] == "unauthorized"
+    assert body["running"] is False and body["healthy"] is False
+
+
+# ------------------------------------------------------------------ ladder after restart
+@pytest.fixture
+def bot_module(tmp_path, monkeypatch):
+    """import probot.bot به پوشهٔ داده chdir می‌کند؛ پوشهٔ داده را موقت و cwd را برگردان."""
+    pytest.importorskip("telegram")
+    cwd = os.getcwd()
+    monkeypatch.setenv("PROBOT_DATA_DIR", str(tmp_path / "probot_bot_data"))
+    monkeypatch.setenv("PROBOT_AUTOSTART", "0")
+    try:
+        from probot import bot
+
+        yield bot
+    finally:
+        os.chdir(cwd)
+
+
+def test_ladder_next_run_after_restart_never_doubles_or_skips(bot_module):
+    ladder_next_run_at = bot_module.ladder_next_run_at
+
+    now = 1_000_000.0
+    # آخرین اجرا ۲ دقیقه پیش، فاصله ۱۰ دقیقه → ۸ دقیقهٔ دیگر (نه فوراً)
+    assert ladder_next_run_at(now=now, last_started=now - 120, interval_minutes=10) == now + 480
+    # چند اجرا جا مانده → فقط یک اجرای جبرانی، ۱۰ ثانیهٔ بعد
+    assert ladder_next_run_at(now=now, last_started=now - 3600, interval_minutes=10) == now + 10
+    # سابقه نداریم (اولین دیپلوی) → یک فاصلهٔ کامل
+    assert ladder_next_run_at(now=now, last_started=None, interval_minutes=10) == now + 600
+
+
+def test_auto_start_catch_up_runs_once_and_seeds_on_first_deploy(bot_module, tmp_path, monkeypatch):
+    from datetime import datetime
+
+    bot = bot_module
+
+    store = StateStore(str(tmp_path / "s.db"))
+    monkeypatch.setattr(bot, "STATE", store)
+    tz = bot.TEHRAN_TZ
+    monkeypatch.setattr(bot, "now_tehran", lambda: datetime(2026, 12, 2, 9, 30, tzinfo=tz))
+    monkeypatch.setattr(bot, "get_start_time_from_config", lambda: (8, 0))
+    monkeypatch.setattr(bot, "get_auto_start_target_admin_ids", lambda primary_chatid=None: [777])
+    monkeypatch.setattr(bot, "is_today_active_weekday", lambda: True)
+    monkeypatch.setattr(bot, "is_stop_time_in_past", lambda: False)
+    monkeypatch.setattr(bot.curd, "getJob", lambda chatid: None)
+    calls = []
+
+    async def fake_auto_start(chatid):
+        calls.append(chatid)
+
+    monkeypatch.setattr(bot, "auto_start_nardeban", fake_auto_start)
+    # اولین اجرای نسخهٔ جدید: جبران نمی‌کند (ممکن است کاربر امروز دستی متوقف کرده باشد)
+    assert asyncio.run(bot.catch_up_auto_start()) == {777: "seeded"}
+    assert calls == []
+    # روز بعد، ربات در ساعت ۸ خاموش بود → دقیقاً یک بار جبران
+    monkeypatch.setattr(bot, "now_tehran", lambda: datetime(2026, 12, 3, 8, 20, tzinfo=tz))
+    assert asyncio.run(bot.catch_up_auto_start()) == {777: "caught_up"}
+    assert asyncio.run(bot.catch_up_auto_start()) == {777: "done"}  # ری‌استارت دوم: تکرار نمی‌شود
+    assert calls == [777]

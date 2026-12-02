@@ -140,16 +140,17 @@ def test_autostart_restarts_stale_process(probot_env, monkeypatch):
     monkeypatch.setattr(runner, "is_running", lambda: state["running"])
     monkeypatch.setattr(runner, "heartbeat_is_stale", lambda **kw: True)
 
-    def fake_stop():
-        state["running"] = False
-        return 0
+    stopped = []
+    monkeypatch.setattr(runner, "stop", lambda: stopped.append(1) or 0)
 
     spawned = []
-    monkeypatch.setattr(runner, "stop", fake_stop)
-    monkeypatch.setattr(runner, "spawn_detached", lambda: spawned.append(1) or 1)
+    monkeypatch.setattr(runner, "spawn_detached", lambda: spawned.append("fg") or 1)
+    monkeypatch.setattr(runner, "spawn_control", lambda cmd: spawned.append(cmd) or 1)
     monkeypatch.setattr(runner, "_last_autostart_check", 0.0)
     runner.maybe_autostart()
-    assert spawned == [1]
+    # درخواست وب منتظر stop نمی‌ماند: restart جدا (detached) اجرا می‌شود
+    assert spawned == ["restart"]
+    assert stopped == []
 
 
 def test_start_or_replace_scheduler_after_shutdown():
