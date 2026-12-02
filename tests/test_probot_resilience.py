@@ -11,6 +11,7 @@ import subprocess
 import sys
 import multiprocessing
 import time
+from pathlib import Path
 
 import pytest
 
@@ -562,6 +563,7 @@ def test_healthz_has_only_safe_fields_and_rate_limit(pdata, tmp_path, monkeypatc
         assert "no-store" in resp.headers["Cache-Control"]
         assert resp.headers["X-RateLimit-Limit"] == "30"
         assert resp.headers["X-RateLimit-Remaining"] == "29"
+        assert resp.headers["X-RateLimit-Store"] == "primary"
         for i in range(29):
             mid = client.get("/probot/healthz", environ_base={"REMOTE_ADDR": "198.51.100.7"})
             assert mid.status_code == 200, i
@@ -572,6 +574,7 @@ def test_healthz_has_only_safe_fields_and_rate_limit(pdata, tmp_path, monkeypatc
         assert limited.status_code == 429
         assert limited.headers["X-RateLimit-Limit"] == "30"
         assert limited.headers["X-RateLimit-Remaining"] == "0"
+        assert limited.headers["X-RateLimit-Store"] == "primary"
         assert set(limited.get_json()) == {"error"}
         other = client.get("/probot/healthz", environ_base={"REMOTE_ADDR": "198.51.100.8"})
         assert other.status_code == 200
@@ -717,9 +720,11 @@ def test_healthz_rate_limit_fails_open(pdata, tmp_path, monkeypatch, caplog):
     assert resp.status_code == 200
     assert set(resp.get_json()) == HEALTH_KEYS
     assert resp.headers["X-RateLimit-Limit"] == "30"
+    assert resp.headers["X-RateLimit-Store"] == "none"
     assert "X-RateLimit-Remaining" not in resp.headers
     again = client.get("/probot/healthz", environ_base={"REMOTE_ADDR": "198.51.100.7"})
     assert again.status_code == 200
+    assert again.headers["X-RateLimit-Store"] == "none"
     assert "X-RateLimit-Remaining" not in again.headers
     messages = [r.message for r in caplog.records if r.name == "probot.healthz"]
     assert messages == ["healthz rate limiter failed open; requests are not being counted"]
@@ -750,11 +755,13 @@ def test_healthz_rate_limit_uses_fallback_store(pdata, tmp_path, monkeypatch, ca
     first = client.get("/probot/healthz", environ_base={"REMOTE_ADDR": "198.51.100.20"})
     assert first.status_code == 200
     assert first.headers["X-RateLimit-Remaining"] == "29"
+    assert first.headers["X-RateLimit-Store"] == "fallback"
     for _ in range(29):
         client.get("/probot/healthz", environ_base={"REMOTE_ADDR": "198.51.100.20"})
     limited = client.get("/probot/healthz", environ_base={"REMOTE_ADDR": "198.51.100.20"})
     assert limited.status_code == 429
     assert limited.headers["X-RateLimit-Remaining"] == "0"
+    assert limited.headers["X-RateLimit-Store"] == "fallback"
     assert (tmp_path / "fallback.db").exists()
     assert not (tmp_path / "no" / "such" / "x.db").exists()
     assert any("fallback store" in r.message for r in caplog.records)
@@ -783,6 +790,113 @@ def test_healthz_ipv6_prefix_shares_a_bucket(pdata, monkeypatch):
     assert limited.status_code == 429
     other = client.get("/probot/healthz", environ_base={"REMOTE_ADDR": "2001:db8:1:3::1"})
     assert other.status_code == 200
+
+
+
+def test_healthz_store_paths_are_absolute_and_cwd_independent(tmp_path, monkeypatch):
+    """مسیر اصلی نسبت به ریشهٔ اپ مطلق است؛ پشتیبان tempfile.gettempdir() نیست."""
+    import tempfile
+
+    from probot import healthz_limit
+
+    app = tmp_path / "app"
+    home = tmp_path / "home"
+    private_tmp = tmp_path / "private-tmp"
+    cwd = tmp_path / "other-cwd"
+    for d in (app, home, private_tmp, cwd):
+        d.mkdir()
+    monkeypatch.setattr(healthz_limit, "app_root", lambda: app)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("TMPDIR", str(private_tmp))
+    monkeypatch.setenv("TEMP", str(private_tmp))
+    monkeypatch.setenv("TMP", str(private_tmp))
+    monkeypatch.delenv("PROBOT_DATA_DIR", raising=False)
+    monkeypatch.setenv("INSTANCE_PATH", "instance")  # نسبی — نباید از cwd تبعیت کند
+    monkeypatch.chdir(cwd)
+
+    primary = Path(healthz_limit.db_path())
+    assert primary.is_absolute()
+    assert primary == app / "instance" / "probot" / "healthz_ratelimit.db"
+    assert cwd not in primary.parents
+
+    fallback = Path(healthz_limit.fallback_db_path())
+    assert fallback.is_absolute()
+    assert fallback == home / ".vinor" / "healthz_ratelimit.db"
+    # حتی اگر TMPDIR/gettempdir برای ورکر خصوصی باشد، پشتیبان آنجا نیست.
+    assert private_tmp.resolve() not in fallback.parents
+    assert fallback.parent == (home / ".vinor")
+
+
+def test_healthz_one_store_across_private_tmp_and_cwd(tmp_path):
+    """اگر مسیر اصلی ننویسد، ورکرها با TMPDIR و cwd متفاوت همان پشتیبان $HOME را می‌بینند."""
+
+    blocked = tmp_path / "blocked"
+    blocked.write_text("not-a-dir", encoding="utf-8")
+    home = tmp_path / "home"
+    home.mkdir()
+    now = 1_700_000_300.0
+
+    def _worker(repo, data_dir, home_dir, tmp_dir, cwd, n, clock, q):
+        import os
+        import sys
+        import traceback
+        from pathlib import Path
+        sys.path.insert(0, repo)
+        os.environ["PROBOT_DATA_DIR"] = data_dir
+        os.environ["HOME"] = home_dir
+        os.environ["TMPDIR"] = tmp_dir
+        os.environ["TEMP"] = tmp_dir
+        os.environ["TMP"] = tmp_dir
+        os.environ.pop("INSTANCE_PATH", None)
+        Path(tmp_dir).mkdir(parents=True, exist_ok=True)
+        Path(cwd).mkdir(parents=True, exist_ok=True)
+        os.chdir(cwd)
+        try:
+            from probot.healthz_limit import rate_ok as _ok
+            allowed = denied = 0
+            for _ in range(n):
+                if _ok("198.51.100.50", now=clock):
+                    allowed += 1
+                else:
+                    denied += 1
+            q.put((allowed, denied, None))
+        except Exception:
+            q.put((0, 0, traceback.format_exc()))
+
+    q = multiprocessing.Queue()
+    p1 = multiprocessing.Process(
+        target=_worker,
+        args=(REPO, str(blocked / "data"), str(home), str(tmp_path / "tmp-a"), str(tmp_path / "cwd-a"), 20, now, q),
+    )
+    p2 = multiprocessing.Process(
+        target=_worker,
+        args=(REPO, str(blocked / "data"), str(home), str(tmp_path / "tmp-b"), str(tmp_path / "cwd-b"), 11, now, q),
+    )
+    p1.start()
+    p2.start()
+    p1.join(timeout=10)
+    p2.join(timeout=10)
+    assert p1.exitcode == 0 and p2.exitcode == 0
+    r1 = q.get(timeout=2)
+    r2 = q.get(timeout=2)
+    assert r1[2] is None, r1[2]
+    assert r2[2] is None, r2[2]
+    assert r1[0] + r2[0] == 30
+    assert r1[1] + r2[1] == 1
+    assert (home / ".vinor" / "healthz_ratelimit.db").exists()
+
+
+def test_healthz_key_normalization_is_stable():
+    from probot.healthz_limit import client_ip, normalize_ip_key
+
+    assert normalize_ip_key("198.51.100.7:443") == "198.51.100.7"
+    assert normalize_ip_key("::ffff:198.51.100.7") == "198.51.100.7"
+    assert normalize_ip_key("2001:DB8:1:2::1") == "2001:db8:1:2::/64"
+    assert normalize_ip_key("[2001:db8:1:2::1]:443") == "2001:db8:1:2::/64"
+    # پشت پروکسی: X-Real-IP و پرش راست XFF بعد از normalize یک کلید می‌دهند
+    assert client_ip("127.0.0.1", "203.0.113.1, 198.51.100.7", "198.51.100.7") == "198.51.100.7"
+    assert client_ip("127.0.0.1", "203.0.113.1, 198.51.100.7:443") == "198.51.100.7"
+    assert client_ip("::ffff:198.51.100.7", "203.0.113.1") == "198.51.100.7"
 
 
 # ------------------------------------------------------------------ ladder after restart

@@ -1365,6 +1365,10 @@ def _healthz_apply_rate_headers(resp, result) -> None:
     resp.headers["X-RateLimit-Limit"] = str(int(getattr(result, "limit", None) or _HEALTHZ_LIMIT))
     if getattr(result, "counted", False) and result.remaining is not None:
         resp.headers["X-RateLimit-Remaining"] = str(max(0, int(result.remaining)))
+    store = getattr(result, "store", None) or "none"
+    if store not in ("primary", "fallback", "none"):
+        store = "none"
+    resp.headers["X-RateLimit-Store"] = store
     resp.headers["X-LiteSpeed-Cache-Control"] = "no-cache"
 
 

@@ -1,12 +1,14 @@
 # -*- coding: utf-8 -*-
 """سقف نرخ مشترک /probot/healthz بین ورکرهای Passenger/LSAPI.
 
-شمارنده در sqlite WAL است (پیش‌فرض: instance/probot/healthz_ratelimit.db).
-اگر آن مسیر قابل‌نوشتن نباشد، یک فایل مشترک در tempdir امتحان می‌شود تا
-ورکرها همچنان یک شمارنده ببینند. اگر هر دو خطا بدهند، درخواست رد نمی‌شود
-(fail open): هرگز ۵۰۰ نمی‌دهیم و دیپلوی را بند نمی‌آوریم؛ یک بار در هر
-پروسس هشدار لاگ می‌شود (بدون مسیر، IP یا راز) و هدر X-RateLimit-Remaining
-نمی‌آید تا از بیرون قابل‌مشاهده باشد.
+شمارنده در sqlite WAL است. مسیر اصلی همیشه مطلق و لنگرشده به ریشهٔ اپ است
+(<app>/instance/probot/healthz_ratelimit.db)، نه cwd. اگر آن فایل قابل‌نوشتن
+نباشد، مسیر پشتیبان هم مطلق و مشترک است ($HOME/.vinor/ یا <app>/instance/)،
+نه tempfile.gettempdir() (در LSAPI اغلب tmp جدا برای هر ورکر است).
+
+اگر هر دو خطا بدهند، درخواست رد نمی‌شود (fail open): هرگز ۵۰۰ نمی‌دهیم و
+دیپلوی را بند نمی‌آوریم؛ یک بار در هر پروسس هشدار لاگ می‌شود (بدون مسیر،
+IP یا راز). هدر X-RateLimit-Store یکی از primary / fallback / none است.
 
 پنجره ثابت است (همان دقیقهٔ یونیکس). سقف: ۳۰ در دقیقه برای هر IP، ۲۴۰ کلی.
 """
@@ -16,15 +18,13 @@ import ipaddress
 import logging
 import os
 import sqlite3
-import tempfile
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
-from .paths import data_path
-
 DB_NAME = "healthz_ratelimit.db"
-FALLBACK_DB_NAME = "vinor-healthz-ratelimit.db"
+FALLBACK_DB_NAME = "healthz_ratelimit.db"
 IP_LIMIT = 30
 GLOBAL_LIMIT = 240
 WINDOW_SEC = 60
@@ -61,6 +61,69 @@ class RateResult:
     counted: bool
     remaining: Optional[int]
     limit: int = IP_LIMIT
+    store: str = "none"  # primary | fallback | none — never a filesystem path
+
+
+def app_root() -> Path:
+    """ریشهٔ مخزن: probot/healthz_limit.py → parents[1]. مستقل از cwd."""
+    return Path(__file__).resolve().parents[1]
+
+
+def _absolute(path: Path, anchor: Path) -> Path:
+    path = path.expanduser()
+    if not path.is_absolute():
+        path = anchor / path
+    return path.resolve()
+
+
+def store_dir() -> Path:
+    """پوشهٔ شمارندهٔ اصلی: مطلق، لنگر به ریشهٔ اپ، و ساخته می‌شود."""
+    root = app_root()
+    raw = (os.environ.get("PROBOT_DATA_DIR") or "").strip()
+    if raw:
+        directory = _absolute(Path(raw), root)
+    else:
+        inst = (os.environ.get("INSTANCE_PATH") or "").strip()
+        if inst:
+            directory = _absolute(Path(inst), root) / "probot"
+        else:
+            directory = root / "instance" / "probot"
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return directory
+
+
+def db_path() -> str:
+    return str(store_dir() / DB_NAME)
+
+
+def fallback_db_path() -> str:
+    """مسیر پشتیبان مشترک و مطلق؛ هرگز tempfile.gettempdir()."""
+    root = app_root()
+    home = (os.environ.get("HOME") or "").strip()
+    if home:
+        directory = _absolute(Path(home), root) / ".vinor"
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            return str(directory / FALLBACK_DB_NAME)
+        except OSError:
+            pass
+    directory = root / "instance"
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return str(directory / "healthz_ratelimit.fallback.db")
+
+
+def candidate_paths() -> list[str]:
+    paths: list[str] = []
+    for path in (db_path(), fallback_db_path()):
+        if path and path not in paths:
+            paths.append(path)
+    return paths
 
 
 def _is_proxy_peer(value: str) -> bool:
@@ -70,13 +133,15 @@ def _is_proxy_peer(value: str) -> bool:
     (TEST-NET مثل 198.51.100.0/24) پروکسی نیستند؛ در ipaddress گاهی
     is_private=True می‌گیرند و نباید به‌خاطر آن XFF را به جای همتا بگیریم.
     """
-    text = (value or "").strip()
+    text = _strip_host(value)
     if not text or text.lower() in {"unknown", "?"}:
         return False
     try:
         addr = ipaddress.ip_address(text)
     except ValueError:
         return False
+    if addr.version == 6 and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
     if addr.is_loopback or addr.is_link_local or addr.is_unspecified:
         return True
     if addr.version == 4:
@@ -84,8 +149,38 @@ def _is_proxy_peer(value: str) -> bool:
     return bool(addr.is_private)
 
 
-def _single_ip(value: str) -> str:
+def _strip_host(value: str) -> str:
     text = (value or "").strip()
+    if not text:
+        return ""
+    if text.startswith("[") and "]" in text:
+        return text[1:text.index("]")]
+    if text.count(":") == 1:
+        host, _, port = text.rpartition(":")
+        if port.isdigit():
+            return host
+    return text
+
+
+def normalize_ip_key(value: str) -> str:
+    """یک کلید پایدار: بدون پورت، IPv4-mapped→IPv4، IPv6 روی /64، حروف کوچک."""
+    text = _strip_host(value)
+    if not text or text.lower() in {"unknown", "?"}:
+        return "?"
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        return text[:64]
+    if addr.version == 6 and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if addr.version == 6:
+        net = ipaddress.ip_network((addr, 64), strict=False)
+        return str(net).lower()[:64]
+    return str(addr)[:64]
+
+
+def _single_ip(value: str) -> str:
+    text = _strip_host(value)
     if not text or "," in text:
         return ""
     try:
@@ -95,19 +190,6 @@ def _single_ip(value: str) -> str:
     return text
 
 
-def _bucket_ip(value: str) -> str:
-    """IPv6 را روی پیشوند /64 جمع می‌کنیم تا آدرس موقت هر درخواست سطل عوض نکند."""
-    text = (value or "").strip() or "?"
-    try:
-        addr = ipaddress.ip_address(text)
-    except ValueError:
-        return text[:64]
-    if addr.version == 6:
-        net = ipaddress.ip_network((addr, 64), strict=False)
-        return str(net)[:64]
-    return text[:64]
-
-
 def client_ip(direct: str, forwarded: str = "", real_ip: str = "") -> str:
     """هویت سقف نرخ: هرگز پرش سمت‌چپ X-Forwarded-For (قابل جعل توسط کلاینت).
 
@@ -115,18 +197,18 @@ def client_ip(direct: str, forwarded: str = "", real_ip: str = "") -> str:
     می‌شوند. روی cPanel/Passenger همتا معمولاً 127.0.0.1 است؛ آن‌وقت
     X-Real-IP (اگر یک IP باشد، معمولاً همان که LiteSpeed نوشته) وگرنه
     آخرین پرش X-Forwarded-For (اضافه‌شده توسط پروکسی). پرش‌های چپ دور زدن
-    سقف را ممکن نمی‌کنند.
+    سقف را ممکن نمی‌کنند. کلید همیشه normalize می‌شود.
     """
     peer = (direct or "").strip()
-    if peer and not _is_proxy_peer(peer):
-        return _bucket_ip(peer)
+    if _strip_host(peer) and not _is_proxy_peer(peer):
+        return normalize_ip_key(peer)
     real = _single_ip(real_ip)
     if real:
-        return _bucket_ip(real)
+        return normalize_ip_key(real)
     parts = [part.strip() for part in (forwarded or "").split(",") if part.strip()]
     if parts:
-        return _bucket_ip(parts[-1])
-    return _bucket_ip(peer or "?")
+        return normalize_ip_key(parts[-1])
+    return normalize_ip_key(peer or "?")
 
 
 def client_ip_from_request(request) -> str:
@@ -143,22 +225,6 @@ def client_ip_from_request(request) -> str:
     headers = getattr(request, "headers", None)
     real_ip = (headers.get("X-Real-IP") if headers else None) or ""
     return client_ip(direct, forwarded, real_ip)
-
-
-def db_path() -> str:
-    return data_path(DB_NAME)
-
-
-def fallback_db_path() -> str:
-    return os.path.join(tempfile.gettempdir(), FALLBACK_DB_NAME)
-
-
-def candidate_paths() -> list[str]:
-    paths: list[str] = []
-    for path in (db_path(), fallback_db_path()):
-        if path and path not in paths:
-            paths.append(path)
-    return paths
 
 
 def _window(now: Optional[float] = None) -> int:
@@ -236,7 +302,7 @@ def rate_check(ip: str, now: Optional[float] = None) -> RateResult:
         if now is None:
             now = _force_now if _force_now is not None else time.time()
         window = _window(now)
-        ip_key = _bucket_ip(ip or "?") or "?"
+        ip_key = normalize_ip_key(ip or "?") or "?"
         paths = candidate_paths()
         for index, path in enumerate(paths):
             try:
@@ -244,14 +310,21 @@ def rate_check(ip: str, now: Optional[float] = None) -> RateResult:
             except Exception:
                 result = None
             if result is not None:
-                if index > 0:
+                store = "fallback" if index > 0 else "primary"
+                if store == "fallback":
                     _log_fallback()
-                return result
+                return RateResult(
+                    ok=result.ok,
+                    counted=result.counted,
+                    remaining=result.remaining,
+                    limit=result.limit,
+                    store=store,
+                )
         _log_fail_open()
-        return RateResult(ok=True, counted=False, remaining=None, limit=IP_LIMIT)
+        return RateResult(ok=True, counted=False, remaining=None, limit=IP_LIMIT, store="none")
     except Exception:
         _log_fail_open()
-        return RateResult(ok=True, counted=False, remaining=None, limit=IP_LIMIT)
+        return RateResult(ok=True, counted=False, remaining=None, limit=IP_LIMIT, store="none")
 
 
 def rate_ok(ip: str, now: Optional[float] = None) -> bool:
