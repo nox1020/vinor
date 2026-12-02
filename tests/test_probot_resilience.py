@@ -559,13 +559,23 @@ def test_healthz_has_only_safe_fields_and_rate_limit(pdata, tmp_path, monkeypatc
         raw = resp.get_data(as_text=True)
         for leak in (secret, "SUPER-SECRET", "424242", "5551234", str(pdata), "/"):
             assert leak not in raw
-        assert resp.headers["Cache-Control"] == "no-store"
-        for _ in range(29):
-            client.get("/probot/healthz", environ_base={"REMOTE_ADDR": "198.51.100.7"})
+        assert "no-store" in resp.headers["Cache-Control"]
+        assert resp.headers["X-RateLimit-Limit"] == "30"
+        assert resp.headers["X-RateLimit-Remaining"] == "29"
+        for i in range(29):
+            mid = client.get("/probot/healthz", environ_base={"REMOTE_ADDR": "198.51.100.7"})
+            assert mid.status_code == 200, i
+            assert mid.headers["X-RateLimit-Remaining"] == str(28 - i)
+        # کش ۵ثانیه‌ای بدنه را تکرار می‌کند، ولی شمارش قبل از کش است
+        assert set(mid.get_json()) == HEALTH_KEYS
         limited = client.get("/probot/healthz", environ_base={"REMOTE_ADDR": "198.51.100.7"})
         assert limited.status_code == 429
+        assert limited.headers["X-RateLimit-Limit"] == "30"
+        assert limited.headers["X-RateLimit-Remaining"] == "0"
+        assert set(limited.get_json()) == {"error"}
         other = client.get("/probot/healthz", environ_base={"REMOTE_ADDR": "198.51.100.8"})
         assert other.status_code == 200
+        assert other.headers["X-RateLimit-Remaining"] == "29"
     finally:
         os.close(fd)
 
@@ -649,6 +659,8 @@ def test_healthz_xff_spoof_does_not_bypass_limit(pdata, monkeypatch):
     # پشت پروکسی (همتا loopback): فقط آخرین آدرس عمومی
     assert client_ip("127.0.0.1", "203.0.113.1, 198.51.100.7") == "198.51.100.7"
     assert client_ip("127.0.0.1", "192.0.2.9, 198.51.100.7") == "198.51.100.7"
+    # X-Real-IP تک‌آدرس (معمولاً نوشتهٔ LiteSpeed) بر پرش راست XFF اولویت دارد
+    assert client_ip("127.0.0.1", "203.0.113.1, 198.51.100.1", "198.51.100.7") == "198.51.100.7"
 
     app = Flask(__name__)
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
@@ -682,22 +694,95 @@ def test_healthz_xff_spoof_does_not_bypass_limit(pdata, monkeypatch):
     assert direct.status_code == 200
 
 
-def test_healthz_rate_limit_fails_open(pdata, tmp_path, monkeypatch):
-    """خطای دیتابیس هرگز ۵۰۰ نمی‌دهد و درخواست را رد نمی‌کند."""
+def test_healthz_rate_limit_fails_open(pdata, tmp_path, monkeypatch, caplog):
+    """خطای دیتابیس هرگز ۵۰۰ نمی‌دهد؛ Remaining نیست و فقط یک هشدار لاگ می‌شود."""
+    import logging
+
     from flask import Flask
 
     from probot import healthz_limit
     from probot import web_app
 
-    monkeypatch.setattr(healthz_limit, "db_path", lambda: str(tmp_path / "no" / "such" / "dir" / "x.db"))
+    bad = str(tmp_path / "no" / "such" / "dir" / "x.db")
+    monkeypatch.setattr(healthz_limit, "candidate_paths", lambda: [bad])
+    monkeypatch.setattr(healthz_limit, "_fail_open_logged", False)
+    caplog.set_level(logging.WARNING, logger="probot.healthz")
     assert healthz_limit.rate_ok("198.51.100.7") is True
 
     app = Flask(__name__)
     app.register_blueprint(web_app.bp)
     monkeypatch.setattr(web_app, "_HEALTHZ_CACHE", {"ts": 0.0, "body": None})
-    resp = app.test_client().get("/probot/healthz", environ_base={"REMOTE_ADDR": "198.51.100.7"})
+    client = app.test_client()
+    resp = client.get("/probot/healthz", environ_base={"REMOTE_ADDR": "198.51.100.7"})
     assert resp.status_code == 200
     assert set(resp.get_json()) == HEALTH_KEYS
+    assert resp.headers["X-RateLimit-Limit"] == "30"
+    assert "X-RateLimit-Remaining" not in resp.headers
+    again = client.get("/probot/healthz", environ_base={"REMOTE_ADDR": "198.51.100.7"})
+    assert again.status_code == 200
+    assert "X-RateLimit-Remaining" not in again.headers
+    messages = [r.message for r in caplog.records if r.name == "probot.healthz"]
+    assert messages == ["healthz rate limiter failed open; requests are not being counted"]
+    joined = " ".join(messages)
+    assert "instance" not in joined and "tmp" not in joined and str(tmp_path) not in joined
+
+
+def test_healthz_rate_limit_uses_fallback_store(pdata, tmp_path, monkeypatch, caplog):
+    """اگر مسیر instance قابل‌نوشتن نباشد، شمارنده در مسیر پشتیبان همچنان سقف را اعمال می‌کند."""
+    import logging
+
+    from flask import Flask
+
+    from probot import healthz_limit
+    from probot import web_app
+
+    primary = str(tmp_path / "no" / "such" / "x.db")
+    fallback = str(tmp_path / "fallback.db")
+    monkeypatch.setattr(healthz_limit, "candidate_paths", lambda: [primary, fallback])
+    monkeypatch.setattr(healthz_limit, "_fallback_logged", False)
+    monkeypatch.setattr(healthz_limit, "_force_now", 1_700_000_180.0)
+    caplog.set_level(logging.WARNING, logger="probot.healthz")
+
+    app = Flask(__name__)
+    app.register_blueprint(web_app.bp)
+    monkeypatch.setattr(web_app, "_HEALTHZ_CACHE", {"ts": 0.0, "body": None})
+    client = app.test_client()
+    first = client.get("/probot/healthz", environ_base={"REMOTE_ADDR": "198.51.100.20"})
+    assert first.status_code == 200
+    assert first.headers["X-RateLimit-Remaining"] == "29"
+    for _ in range(29):
+        client.get("/probot/healthz", environ_base={"REMOTE_ADDR": "198.51.100.20"})
+    limited = client.get("/probot/healthz", environ_base={"REMOTE_ADDR": "198.51.100.20"})
+    assert limited.status_code == 429
+    assert limited.headers["X-RateLimit-Remaining"] == "0"
+    assert (tmp_path / "fallback.db").exists()
+    assert not (tmp_path / "no" / "such" / "x.db").exists()
+    assert any("fallback store" in r.message for r in caplog.records)
+
+
+def test_healthz_ipv6_prefix_shares_a_bucket(pdata, monkeypatch):
+    """آدرس‌های موقت IPv6 در یک /64 یک سطل دارند."""
+    from flask import Flask
+
+    from probot import healthz_limit
+    from probot import web_app
+    from probot.healthz_limit import client_ip
+
+    assert client_ip("2001:db8:1:2::1") == "2001:db8:1:2::/64"
+    assert client_ip("2001:db8:1:2:aaaa::9") == "2001:db8:1:2::/64"
+
+    app = Flask(__name__)
+    app.register_blueprint(web_app.bp)
+    monkeypatch.setattr(web_app, "_HEALTHZ_CACHE", {"ts": 0.0, "body": None})
+    monkeypatch.setattr(healthz_limit, "_force_now", 1_700_000_240.0)
+    client = app.test_client()
+    for i in range(30):
+        resp = client.get("/probot/healthz", environ_base={"REMOTE_ADDR": f"2001:db8:1:2::{i+1:x}"})
+        assert resp.status_code == 200, i
+    limited = client.get("/probot/healthz", environ_base={"REMOTE_ADDR": "2001:db8:1:2:ffff::1"})
+    assert limited.status_code == 429
+    other = client.get("/probot/healthz", environ_base={"REMOTE_ADDR": "2001:db8:1:3::1"})
+    assert other.status_code == 200
 
 
 # ------------------------------------------------------------------ ladder after restart

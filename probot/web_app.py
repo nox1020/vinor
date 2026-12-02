@@ -11,7 +11,7 @@ from flask import Blueprint, Flask, flash, get_flashed_messages, make_response, 
 from .curds import CreateDB, curdCommands, natural_flow_range_minutes_from_manage_row
 from .dapi import api as DivarApi, pack_login_cookie
 from .loadConfig import configBot
-from .healthz_limit import client_ip_from_request as _healthz_client_ip, rate_ok as _healthz_rate_ok
+from .healthz_limit import IP_LIMIT as _HEALTHZ_LIMIT, client_ip_from_request as _healthz_client_ip, rate_check as _healthz_rate_check
 from .paths import config_file, data_path, is_configured, load_config, load_file_config
 
 # Windows console encoding
@@ -91,7 +91,9 @@ def _probot_before_request():
 @bp.after_request
 def _probot_no_index(resp):
     resp.headers.setdefault("X-Robots-Tag", "noindex, nofollow")
-    resp.headers["Cache-Control"] = "no-store"
+    # no-store alone را بعضی لایه‌های LiteSpeed/CDN نادیده می‌گیرند
+    resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private, max-age=0"
+    resp.headers.setdefault("Pragma", "no-cache")
     return resp
 
 
@@ -1355,9 +1357,15 @@ def _relay_safe_url(url):
         return "?"
 
 
-_HEALTHZ_LIMIT = 30  # درخواست در دقیقه برای هر IP
-_HEALTHZ_GLOBAL_LIMIT = 240
 _HEALTHZ_CACHE: dict = {"ts": 0.0, "body": None}
+
+
+def _healthz_apply_rate_headers(resp, result) -> None:
+    """هدرهای بی‌خطر برای مشاهدهٔ سقف از بیرون. JSON را عوض نمی‌کنند."""
+    resp.headers["X-RateLimit-Limit"] = str(int(getattr(result, "limit", None) or _HEALTHZ_LIMIT))
+    if getattr(result, "counted", False) and result.remaining is not None:
+        resp.headers["X-RateLimit-Remaining"] = str(max(0, int(result.remaining)))
+    resp.headers["X-LiteSpeed-Cache-Control"] = "no-cache"
 
 
 @bp.route("/healthz", methods=["GET"])
@@ -1366,18 +1374,20 @@ def healthz():
 
     فقط: running، healthy، heartbeat_age_sec، token_source (نام منبع)، bale_auth
     (ok|unauthorized|unknown)، last_poll_age_sec، cron_installed. بدون توکن، pid، مسیر،
-    شماره یا دادهٔ کاربر. نرخ: ۳۰ در دقیقه برای هر IP (شمارندهٔ مشترک بین ورکرها)؛
-    پاسخ ۵ ثانیه کش می‌شود.
+    شماره یا دادهٔ کاربر. نرخ: ۳۰ در دقیقه برای هر IP (شمارندهٔ مشترک بین ورکرها،
+    قبل از کش ۵ ثانیه‌ای). پاسخ ۵ ثانیه کش می‌شود.
     """
     import time as _t
 
     from .runner import health_summary
 
-    ip = _healthz_client_ip(request)
-    if not _healthz_rate_ok(ip):
+    # شمارش قبل از کش بدنه؛ کش فقط health_summary را کم‌هزینه می‌کند.
+    result = _healthz_rate_check(_healthz_client_ip(request))
+    if not result.ok:
         resp = _relay_jsonify({"error": "rate limited"})
         resp.status_code = 429
         resp.headers["Retry-After"] = "60"
+        _healthz_apply_rate_headers(resp, result)
         return resp
     now = _t.monotonic()
     body = _HEALTHZ_CACHE.get("body")
@@ -1393,6 +1403,7 @@ def healthz():
         _HEALTHZ_CACHE.update(ts=now, body=body)
     resp = _relay_jsonify(body)
     resp.status_code = 200
+    _healthz_apply_rate_headers(resp, result)
     return resp
 
 
