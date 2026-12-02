@@ -11,6 +11,7 @@ from flask import Blueprint, Flask, flash, get_flashed_messages, make_response, 
 from .curds import CreateDB, curdCommands, natural_flow_range_minutes_from_manage_row
 from .dapi import api as DivarApi, pack_login_cookie
 from .loadConfig import configBot
+from .healthz_limit import client_ip_from_request as _healthz_client_ip, rate_ok as _healthz_rate_ok
 from .paths import config_file, data_path, is_configured, load_config, load_file_config
 
 # Windows console encoding
@@ -1356,26 +1357,7 @@ def _relay_safe_url(url):
 
 _HEALTHZ_LIMIT = 30  # درخواست در دقیقه برای هر IP
 _HEALTHZ_GLOBAL_LIMIT = 240
-_HEALTHZ_HITS: dict = {}
 _HEALTHZ_CACHE: dict = {"ts": 0.0, "body": None}
-
-
-def _healthz_rate_ok(ip: str) -> bool:
-    import time as _t
-
-    now = _t.monotonic()
-    window = now - 60.0
-    if len(_HEALTHZ_HITS) > 2048:
-        _HEALTHZ_HITS.clear()
-    for key in (ip, "*"):
-        hits = [h for h in _HEALTHZ_HITS.get(key, []) if h > window]
-        limit = _HEALTHZ_GLOBAL_LIMIT if key == "*" else _HEALTHZ_LIMIT
-        if len(hits) >= limit:
-            _HEALTHZ_HITS[key] = hits
-            return False
-        hits.append(now)
-        _HEALTHZ_HITS[key] = hits
-    return True
 
 
 @bp.route("/healthz", methods=["GET"])
@@ -1384,13 +1366,14 @@ def healthz():
 
     فقط: running، healthy، heartbeat_age_sec، token_source (نام منبع)، bale_auth
     (ok|unauthorized|unknown)، last_poll_age_sec، cron_installed. بدون توکن، pid، مسیر،
-    شماره یا دادهٔ کاربر. نرخ: ۳۰ در دقیقه برای هر IP؛ پاسخ ۵ ثانیه کش می‌شود.
+    شماره یا دادهٔ کاربر. نرخ: ۳۰ در دقیقه برای هر IP (شمارندهٔ مشترک بین ورکرها)؛
+    پاسخ ۵ ثانیه کش می‌شود.
     """
     import time as _t
 
     from .runner import health_summary
 
-    ip = (request.remote_addr or "?")[:64]
+    ip = _healthz_client_ip(request)
     if not _healthz_rate_ok(ip):
         resp = _relay_jsonify({"error": "rate limited"})
         resp.status_code = 429

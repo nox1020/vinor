@@ -9,6 +9,7 @@ import random
 import signal
 import subprocess
 import sys
+import multiprocessing
 import time
 
 import pytest
@@ -151,11 +152,15 @@ def test_journal_survives_server_that_deletes_on_delivery(tmp_path):
     async def handler(upd):
         seen.append(upd.update_id)
 
+    # توقف به‌محض دیده‌شدن ۴۱ و ۴۲، getUpdates را قبل از ثبت offset قطع می‌کرد.
+    # تا ۵ ثانیه صبر کن تا خودِ poller بعد از تخلیهٔ ژورنال offset را ثبت کند.
     asyncio.run(_run_until(
         _poller(store, PollStatus(str(tmp_path)), bot, handler, asyncio.Event()),
-        lambda: len(seen) >= 2,
+        lambda: 43 in bot.offsets,
+        limit=5.0,
     ))
     assert seen == [41, 42]
+    assert bot.offsets, "offset was never recorded after journal drain"
     assert bot.offsets[0] == 43  # بعد از تخلیهٔ ژورنال از offset درست ادامه می‌دهد
 
 
@@ -419,8 +424,11 @@ def test_maybe_autostart_logs_instead_of_swallowing(pdata, monkeypatch, caplog):
 
     monkeypatch.setenv("PROBOT_AUTOSTART", "1")
     monkeypatch.setenv("PROBOT_BALE_TOKEN", "111:env-token")
-    monkeypatch.setattr(runner, "_last_autostart_check", 0.0)
-    monkeypatch.setattr(runner, "_last_autostart_error_log", 0.0)
+    # خط مبنا باید بیش از ۳۰۰ ثانیه پشت monotonic باشد. روی رانر تازه
+    # time.monotonic() نزدیک صفر است و مقدار ۰.۰ هنوز داخل پنجرهٔ سرکوب است.
+    now = time.monotonic()
+    monkeypatch.setattr(runner, "_last_autostart_check", now - runner.AUTOSTART_INTERVAL_SEC - 1.0)
+    monkeypatch.setattr(runner, "_last_autostart_error_log", now - 301.0)
 
     def boom():
         raise RuntimeError("spawn failed")
@@ -538,8 +546,9 @@ def test_healthz_has_only_safe_fields_and_rate_limit(pdata, tmp_path, monkeypatc
     try:
         app = Flask(__name__)
         app.register_blueprint(web_app.bp)
-        monkeypatch.setattr(web_app, "_HEALTHZ_HITS", {})
         monkeypatch.setattr(web_app, "_HEALTHZ_CACHE", {"ts": 0.0, "body": None})
+        from probot import healthz_limit
+        monkeypatch.setattr(healthz_limit, "_force_now", 1_700_000_000.0)
         client = app.test_client()
         resp = client.get("/probot/healthz", environ_base={"REMOTE_ADDR": "198.51.100.7"})
         assert resp.status_code == 200
@@ -570,12 +579,125 @@ def test_healthz_unauthorized_and_unconfigured(pdata, monkeypatch):
     atomic_write_json(str(pdata / "poll_status.json"), {"auth": "unauthorized"})
     app = Flask(__name__)
     app.register_blueprint(web_app.bp)
-    monkeypatch.setattr(web_app, "_HEALTHZ_HITS", {})
     monkeypatch.setattr(web_app, "_HEALTHZ_CACHE", {"ts": 0.0, "body": None})
     body = app.test_client().get("/probot/healthz").get_json()
     assert set(body) == HEALTH_KEYS
     assert body["bale_auth"] == "unauthorized"
     assert body["running"] is False and body["healthy"] is False
+
+
+
+
+def test_healthz_rate_limit_shared_across_processes(pdata):
+    """دو پروسس جدا (مثل دو ورکر Passenger) یک شمارنده را می‌بینند؛ درخواست ۳۱ام ۴۲۹ است."""
+    from probot.healthz_limit import rate_ok
+
+    now = 1_700_000_000.0  # پنجرهٔ ثابت تا مرز دقیقه تست را خراب نکند
+    # پیش‌گرم: اسکیما ساخته شود قبل از مسابقهٔ دو پروسس
+    assert rate_ok("198.51.100.40", now=now) is True
+
+    def _worker(data_dir, ip, n, clock, q, repo):
+        import os
+        import sys
+        import traceback
+        sys.path.insert(0, repo)
+        os.environ["PROBOT_DATA_DIR"] = data_dir
+        try:
+            from probot.healthz_limit import rate_ok as _ok
+            allowed = denied = 0
+            for _ in range(n):
+                if _ok(ip, now=clock):
+                    allowed += 1
+                else:
+                    denied += 1
+            q.put((allowed, denied, None))
+        except Exception:
+            q.put((0, 0, traceback.format_exc()))
+
+    # یک درخواست پیش‌گرم + ۲۰ + ۱۰ = ۳۱ام باید رد شود؛ دو ورکر جمعاً ۳۰ مجاز
+    q = multiprocessing.Queue()
+    p1 = multiprocessing.Process(target=_worker, args=(str(pdata), "198.51.100.40", 20, now, q, REPO))
+    p2 = multiprocessing.Process(target=_worker, args=(str(pdata), "198.51.100.40", 10, now, q, REPO))
+    p1.start()
+    p2.start()
+    p1.join(timeout=10)
+    p2.join(timeout=10)
+    assert p1.exitcode == 0 and p2.exitcode == 0
+    r1 = q.get(timeout=2)
+    r2 = q.get(timeout=2)
+    assert r1[2] is None, r1[2]
+    assert r2[2] is None, r2[2]
+    allowed = r1[0] + r2[0]
+    denied = r1[1] + r2[1]
+    # پیش‌گرم + allowed از دو ورکر باید دقیقاً ۳۰ باشد؛ یکی از ۳۱ درخواست ورکرها رد می‌شود
+    assert allowed + 1 == 30
+    assert denied == 1
+    assert rate_ok("198.51.100.40", now=now) is False
+    assert rate_ok("198.51.100.41", now=now) is True
+
+
+def test_healthz_xff_spoof_does_not_bypass_limit(pdata, monkeypatch):
+    """پرش چپ X-Forwarded-For سقف را عوض نمی‌کند؛ فقط پرش راست (اضافه‌شده توسط پروکسی) یا REMOTE_ADDR."""
+    from flask import Flask
+    from werkzeug.middleware.proxy_fix import ProxyFix
+
+    from probot import web_app
+    from probot.healthz_limit import client_ip
+
+    # همتای عمومی: هدر جعلی نادیده گرفته می‌شود
+    assert client_ip("198.51.100.7", "203.0.113.1") == "198.51.100.7"
+    # پشت پروکسی (همتا loopback): فقط آخرین آدرس عمومی
+    assert client_ip("127.0.0.1", "203.0.113.1, 198.51.100.7") == "198.51.100.7"
+    assert client_ip("127.0.0.1", "192.0.2.9, 198.51.100.7") == "198.51.100.7"
+
+    app = Flask(__name__)
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+    app.register_blueprint(web_app.bp)
+    monkeypatch.setattr(web_app, "_HEALTHZ_CACHE", {"ts": 0.0, "body": None})
+    from probot import healthz_limit
+    monkeypatch.setattr(healthz_limit, "_force_now", 1_700_000_060.0)
+    client = app.test_client()
+
+    def hit(xff: str, peer: str = "127.0.0.1"):
+        return client.get(
+            "/probot/healthz",
+            headers={"X-Forwarded-For": xff},
+            environ_base={"REMOTE_ADDR": peer},
+        )
+
+    # ۳۰ درخواست از یک کلاینت واقعی، با پرش چپ متفاوت در هر بار (تلاش برای دور زدن)
+    for i in range(30):
+        resp = hit(f"203.0.113.{i}, 198.51.100.7")
+        assert resp.status_code == 200, i
+    limited = hit("203.0.113.99, 198.51.100.7")
+    assert limited.status_code == 429
+    # هنوز همان کلاینت، فقط spoof عوض شده
+    still = hit("192.0.2.1, 198.51.100.7")
+    assert still.status_code == 429
+    # کلاینت واقعی دیگر (پرش راست متفاوت) باید 200 بگیرد
+    other = hit("203.0.113.50, 198.51.100.8")
+    assert other.status_code == 200
+    # همتای عمومی مستقیم: XFF سمت چپ دیده نمی‌شود؛ همان IP سقف جدا دارد
+    direct = client.get("/probot/healthz", environ_base={"REMOTE_ADDR": "198.51.100.9"})
+    assert direct.status_code == 200
+
+
+def test_healthz_rate_limit_fails_open(pdata, tmp_path, monkeypatch):
+    """خطای دیتابیس هرگز ۵۰۰ نمی‌دهد و درخواست را رد نمی‌کند."""
+    from flask import Flask
+
+    from probot import healthz_limit
+    from probot import web_app
+
+    monkeypatch.setattr(healthz_limit, "db_path", lambda: str(tmp_path / "no" / "such" / "dir" / "x.db"))
+    assert healthz_limit.rate_ok("198.51.100.7") is True
+
+    app = Flask(__name__)
+    app.register_blueprint(web_app.bp)
+    monkeypatch.setattr(web_app, "_HEALTHZ_CACHE", {"ts": 0.0, "body": None})
+    resp = app.test_client().get("/probot/healthz", environ_base={"REMOTE_ADDR": "198.51.100.7"})
+    assert resp.status_code == 200
+    assert set(resp.get_json()) == HEALTH_KEYS
 
 
 # ------------------------------------------------------------------ ladder after restart
