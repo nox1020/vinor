@@ -85,10 +85,18 @@ class ClientIpTests(unittest.TestCase):
         seen = public_client_ip("8.8.8.8", "1.0.0.1, 1.1.1.1")
         self.assertEqual(seen, "8.8.8.8")
 
-    def test_loopback_uses_rightmost_public_forwarded(self) -> None:
+    def test_loopback_without_trusted_list_ignores_forwarded(self) -> None:
         from app.auth.otp.request_meta import public_client_ip
 
-        seen = public_client_ip("127.0.0.1", "1.0.0.1, 8.8.8.8")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("VINOR_TRUSTED_PROXIES", None)
+            self.assertEqual(public_client_ip("127.0.0.1", "1.0.0.1, 8.8.8.8"), "127.0.0.1")
+
+    def test_trusted_loopback_uses_rightmost_untrusted_forwarded(self) -> None:
+        from app.auth.otp.request_meta import public_client_ip
+
+        with mock.patch.dict(os.environ, {"VINOR_TRUSTED_PROXIES": "loopback"}):
+            seen = public_client_ip("127.0.0.1", "1.0.0.1, 8.8.8.8")
         self.assertEqual(seen, "8.8.8.8")
 
     def test_private_without_header_stays_private(self) -> None:

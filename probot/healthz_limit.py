@@ -52,13 +52,6 @@ CREATE TABLE IF NOT EXISTS hits (
 """
 
 
-_RFC1918 = (
-    ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.168.0.0/16"),
-)
-
-
 @dataclass(frozen=True)
 class RateResult:
     ok: bool
@@ -68,6 +61,7 @@ class RateResult:
     store: str = "none"  # primary | fallback | none — never a filesystem path
     key_fp: str = ""     # 8 hex; sha256(daily_salt + key), never the raw IP
     worker_fp: str = ""  # 6 hex; sha256(salt + pid), never the raw pid
+    peer: str = ""       # public | private — kind of the ORIGINAL TCP peer, never the address
 
 
 def app_root() -> Path:
@@ -132,105 +126,40 @@ def candidate_paths() -> list[str]:
     return paths
 
 
-def _is_proxy_peer(value: str) -> bool:
-    """همتای TCP که معمولاً خودِ پروکسی cPanel/Passenger/LiteSpeed است.
-
-    فقط loopback، link-local، و RFC1918 (و معادل IPv6). بازه‌های مستند
-    (TEST-NET مثل 198.51.100.0/24) پروکسی نیستند؛ در ipaddress گاهی
-    is_private=True می‌گیرند و نباید به‌خاطر آن XFF را به جای همتا بگیریم.
-    """
-    text = _strip_host(value)
-    if not text or text.lower() in {"unknown", "?"}:
-        return False
-    try:
-        addr = ipaddress.ip_address(text)
-    except ValueError:
-        return False
-    if addr.version == 6 and addr.ipv4_mapped is not None:
-        addr = addr.ipv4_mapped
-    if addr.is_loopback or addr.is_link_local or addr.is_unspecified:
-        return True
-    if addr.version == 4:
-        return any(addr in net for net in _RFC1918)
-    return bool(addr.is_private)
-
-
-def _strip_host(value: str) -> str:
-    text = (value or "").strip()
-    if not text:
-        return ""
-    if text.startswith("[") and "]" in text:
-        return text[1:text.index("]")]
-    if text.count(":") == 1:
-        host, _, port = text.rpartition(":")
-        if port.isdigit():
-            return host
-    return text
-
-
 def normalize_ip_key(value: str) -> str:
-    """یک کلید پایدار: بدون پورت، IPv4-mapped→IPv4، IPv6 روی /64، حروف کوچک."""
-    text = _strip_host(value)
+    """کلید سطل: IP یکتا (بدون پورت، IPv4-mapped→IPv4)، IPv6 روی /64."""
+    from app.utils.client_ip import normalize_ip
+
+    text = normalize_ip(value)
     if not text or text.lower() in {"unknown", "?"}:
         return "?"
     try:
         addr = ipaddress.ip_address(text)
     except ValueError:
         return text[:64]
-    if addr.version == 6 and addr.ipv4_mapped is not None:
-        addr = addr.ipv4_mapped
     if addr.version == 6:
-        net = ipaddress.ip_network((addr, 64), strict=False)
-        return str(net).lower()[:64]
+        return str(ipaddress.ip_network((addr, 64), strict=False)).lower()[:64]
     return str(addr)[:64]
 
 
-def _single_ip(value: str) -> str:
-    text = _strip_host(value)
-    if not text or "," in text:
-        return ""
-    try:
-        ipaddress.ip_address(text)
-    except ValueError:
-        return ""
-    return text
-
-
 def client_ip(direct: str, forwarded: str = "", real_ip: str = "") -> str:
-    """هویت سقف نرخ: هرگز پرش سمت‌چپ X-Forwarded-For (قابل جعل توسط کلاینت).
+    """کلید سطل از همتای TCP اصلی؛ XFF/X-Real-IP فقط از پروکسی مورد اعتماد (VINOR_TRUSTED_PROXIES)."""
+    from app.utils.client_ip import resolve_client_ip
 
-    اگر همتای TCP خودِ پروکسی نباشد، همان همتا است و هدرها نادیده گرفته
-    می‌شوند. روی cPanel/Passenger همتا معمولاً 127.0.0.1 است؛ آن‌وقت
-    X-Real-IP (اگر یک IP باشد، معمولاً همان که LiteSpeed نوشته) وگرنه
-    آخرین پرش X-Forwarded-For (اضافه‌شده توسط پروکسی). پرش‌های چپ دور زدن
-    سقف را ممکن نمی‌کنند. کلید همیشه normalize می‌شود.
-    """
-    peer = (direct or "").strip()
-    if _strip_host(peer) and not _is_proxy_peer(peer):
-        return normalize_ip_key(peer)
-    real = _single_ip(real_ip)
-    if real:
-        return normalize_ip_key(real)
-    parts = [part.strip() for part in (forwarded or "").split(",") if part.strip()]
-    if parts:
-        return normalize_ip_key(parts[-1])
-    return normalize_ip_key(peer or "?")
+    return normalize_ip_key(resolve_client_ip(direct, forwarded, real_ip))
 
 
 def client_ip_from_request(request) -> str:
-    """با ProxyFix(x_for=1) هم درست کار می‌کند: مقدارهای اصلی environ خوانده می‌شوند."""
-    environ = getattr(request, "environ", None) or {}
-    orig_addr = environ.get("werkzeug.proxy_fix.orig_remote_addr")
-    orig_xff = environ.get("werkzeug.proxy_fix.orig_http_x_forwarded_for")
-    direct = orig_addr if orig_addr is not None else (getattr(request, "remote_addr", None) or "")
-    if orig_xff is not None:
-        forwarded = orig_xff
-    else:
-        headers = getattr(request, "headers", None)
-        forwarded = (headers.get("X-Forwarded-For") if headers else None) or ""
-    headers = getattr(request, "headers", None)
-    real_ip = (headers.get("X-Real-IP") if headers else None) or ""
-    return client_ip(direct, forwarded, real_ip)
+    """هویت از REMOTE_ADDR اصلی (پیش از ProxyFix)، نه از remote_addr بازنویسی‌شده."""
+    from app.utils.client_ip import client_ip_from_request as _cip
+
+    return normalize_ip_key(_cip(request))
+
+
+def request_peer_kind(request) -> str:
+    from app.utils.client_ip import peer_kind_from_request
+
+    return peer_kind_from_request(request)
 
 
 def _window(now: Optional[float] = None) -> int:
@@ -366,7 +295,7 @@ def _count_in(path: str, ip_key: str, window: int) -> Optional[RateResult]:
         conn.close()
 
 
-def rate_check(ip: str, now: Optional[float] = None) -> RateResult:
+def rate_check(ip: str, now: Optional[float] = None, peer: str = "") -> RateResult:
     """نتیجهٔ شمارش. counted=False یعنی fail open (هدر Remaining نباید بیاید)."""
     try:
         if now is None:
@@ -392,11 +321,12 @@ def rate_check(ip: str, now: Optional[float] = None) -> RateResult:
                     store=store,
                     key_fp=key_fp,
                     worker_fp=worker_fp,
+                    peer=peer,
                 )
         _log_fail_open()
         return RateResult(
             ok=True, counted=False, remaining=None, limit=IP_LIMIT, store="none",
-            key_fp=key_fp, worker_fp=worker_fp,
+            key_fp=key_fp, worker_fp=worker_fp, peer=peer,
         )
     except Exception:
         _log_fail_open()
@@ -407,7 +337,7 @@ def rate_check(ip: str, now: Optional[float] = None) -> RateResult:
             key_fp, worker_fp = "", ""
         return RateResult(
             ok=True, counted=False, remaining=None, limit=IP_LIMIT, store="none",
-            key_fp=key_fp, worker_fp=worker_fp,
+            key_fp=key_fp, worker_fp=worker_fp, peer=peer,
         )
 
 

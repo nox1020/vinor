@@ -339,7 +339,8 @@ def track_land_view_async(code: str) -> None:
         return
     try:
         app_obj = current_app._get_current_object()
-        visitor_ip = request.remote_addr or ""
+        from app.utils.client_ip import client_ip_from_request as _vinor_client_ip
+        visitor_ip = _vinor_client_ip(request) or ""
         user_agent = (request.headers.get("User-Agent", "") or "")[:200]
 
         def _worker() -> None:

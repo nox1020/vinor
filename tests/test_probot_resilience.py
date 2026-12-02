@@ -650,51 +650,84 @@ def test_healthz_rate_limit_shared_across_processes(pdata):
 
 
 def test_healthz_xff_spoof_does_not_bypass_limit(pdata, monkeypatch):
-    """پرش چپ X-Forwarded-For سقف را عوض نمی‌کند؛ فقط پرش راست (اضافه‌شده توسط پروکسی) یا REMOTE_ADDR."""
+    """همتای عمومی: X-Forwarded-For/X-Real-IP هرگز هویت را عوض نمی‌کند (حتی با ProxyFix تولید)."""
     from flask import Flask
     from werkzeug.middleware.proxy_fix import ProxyFix
 
     from probot import web_app
     from probot.healthz_limit import client_ip
 
-    # همتای عمومی: هدر جعلی نادیده گرفته می‌شود
+    monkeypatch.delenv("VINOR_TRUSTED_PROXIES", raising=False)
     assert client_ip("198.51.100.7", "203.0.113.1") == "198.51.100.7"
-    # پشت پروکسی (همتا loopback): فقط آخرین آدرس عمومی
-    assert client_ip("127.0.0.1", "203.0.113.1, 198.51.100.7") == "198.51.100.7"
-    assert client_ip("127.0.0.1", "192.0.2.9, 198.51.100.7") == "198.51.100.7"
-    # X-Real-IP تک‌آدرس (معمولاً نوشتهٔ LiteSpeed) بر پرش راست XFF اولویت دارد
-    assert client_ip("127.0.0.1", "203.0.113.1, 198.51.100.1", "198.51.100.7") == "198.51.100.7"
+    assert client_ip("198.51.100.7", "203.0.113.1, 198.51.100.9", "192.0.2.5") == "198.51.100.7"
+    # همتای loopback بدون فهرست پروکسی مورد اعتماد: هدر خوانده نمی‌شود
+    assert client_ip("127.0.0.1", "203.0.113.1, 198.51.100.7") == "127.0.0.1"
 
     app = Flask(__name__)
-    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=0, x_proto=1, x_host=1)
     app.register_blueprint(web_app.bp)
     monkeypatch.setattr(web_app, "_HEALTHZ_CACHE", {"ts": 0.0, "body": None})
     from probot import healthz_limit
     monkeypatch.setattr(healthz_limit, "_force_now", 1_700_000_060.0)
     client = app.test_client()
 
-    def hit(xff: str, peer: str = "127.0.0.1"):
+    def hit(xff: str, peer: str = "198.51.100.7"):
         return client.get(
             "/probot/healthz",
             headers={"X-Forwarded-For": xff},
             environ_base={"REMOTE_ADDR": peer},
         )
 
-    # ۳۰ درخواست از یک کلاینت واقعی، با پرش چپ متفاوت در هر بار (تلاش برای دور زدن)
     for i in range(30):
-        resp = hit(f"203.0.113.{i}, 198.51.100.7")
+        resp = hit(f"203.0.113.{i}, 198.51.100.{i}")
         assert resp.status_code == 200, i
-    limited = hit("203.0.113.99, 198.51.100.7")
-    assert limited.status_code == 429
-    # هنوز همان کلاینت، فقط spoof عوض شده
-    still = hit("192.0.2.1, 198.51.100.7")
-    assert still.status_code == 429
-    # کلاینت واقعی دیگر (پرش راست متفاوت) باید 200 بگیرد
-    other = hit("203.0.113.50, 198.51.100.8")
-    assert other.status_code == 200
-    # همتای عمومی مستقیم: XFF سمت چپ دیده نمی‌شود؛ همان IP سقف جدا دارد
-    direct = client.get("/probot/healthz", environ_base={"REMOTE_ADDR": "198.51.100.9"})
-    assert direct.status_code == 200
+        assert resp.headers["X-RateLimit-Peer"] == "public"
+    assert hit("203.0.113.99, 198.51.100.99").status_code == 429
+    assert hit("192.0.2.1").status_code == 429
+    # همان مقدار XFF از همتای دیگر: سطل جدا
+    assert hit("203.0.113.1", peer="198.51.100.8").status_code == 200
+
+
+def test_healthz_trusted_proxy_mode_reads_forwarded_for(pdata, monkeypatch):
+    """با VINOR_TRUSTED_PROXIES و همتای loopback، پرش راستِ غیرپروکسی کلید است."""
+    from flask import Flask
+    from werkzeug.middleware.proxy_fix import ProxyFix
+
+    from probot import healthz_limit, web_app
+    from probot.healthz_limit import client_ip
+
+    monkeypatch.setenv("VINOR_TRUSTED_PROXIES", "127.0.0.1")
+    assert client_ip("127.0.0.1", "203.0.113.1, 198.51.100.7") == "198.51.100.7"
+    assert client_ip("127.0.0.1", "203.0.113.1, 198.51.100.1", "198.51.100.7") == "198.51.100.1"
+    assert client_ip("127.0.0.1", "", "198.51.100.7") == "198.51.100.7"
+    # همتای عمومی حتی اگر در فهرست باشد پروکسی حساب نمی‌شود
+    monkeypatch.setenv("VINOR_TRUSTED_PROXIES", "198.51.100.7")
+    assert client_ip("198.51.100.7", "203.0.113.1") == "198.51.100.7"
+    monkeypatch.setenv("VINOR_TRUSTED_PROXIES", "127.0.0.1")
+
+    app = Flask(__name__)
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=0, x_proto=1, x_host=1)
+    app.register_blueprint(web_app.bp)
+    monkeypatch.setattr(web_app, "_HEALTHZ_CACHE", {"ts": 0.0, "body": None})
+    monkeypatch.setattr(healthz_limit, "_force_now", 1_700_000_100.0)
+    client = app.test_client()
+
+    def hit(xff: str):
+        return client.get(
+            "/probot/healthz",
+            headers={"X-Forwarded-For": xff},
+            environ_base={"REMOTE_ADDR": "127.0.0.1"},
+        )
+
+    keys = set()
+    for i in range(30):
+        resp = hit(f"203.0.113.{i}, 198.51.100.7")  # پرش چپ جعلی، پرش راست پروکسی
+        assert resp.status_code == 200, i
+        assert resp.headers["X-RateLimit-Peer"] == "private"
+        keys.add(resp.headers["X-RateLimit-Key"])
+    assert len(keys) == 1
+    assert hit("203.0.113.77, 198.51.100.7").status_code == 429
+    assert hit("203.0.113.1, 198.51.100.8").status_code == 200
 
 
 def test_healthz_rate_limit_fails_open(pdata, tmp_path, monkeypatch, caplog):
@@ -886,8 +919,10 @@ def test_healthz_one_store_across_private_tmp_and_cwd(tmp_path):
     assert (home / ".vinor" / "healthz_ratelimit.db").exists()
 
 
-def test_healthz_key_normalization_is_stable():
+def test_healthz_key_normalization_is_stable(monkeypatch):
     from probot.healthz_limit import client_ip, normalize_ip_key
+
+    monkeypatch.setenv("VINOR_TRUSTED_PROXIES", "loopback")
 
     assert normalize_ip_key("198.51.100.7:443") == "198.51.100.7"
     assert normalize_ip_key("::ffff:198.51.100.7") == "198.51.100.7"

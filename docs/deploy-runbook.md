@@ -312,3 +312,11 @@ git rev-parse --short=7 origin/main
 `sha` باید با خروجی git یکی باشد. `GET /healthz` همچنان 204 بدون بدنه است.
 
 <!-- deploy trigger 2026-10-15j -->
+
+## هویت IP کلاینت و سقف‌های نرخ
+
+روی cPanel با LiteSpeed+LSAPI همتای TCP (`REMOTE_ADDR`) همان کلاینت واقعی است و `X-Forwarded-For` را خود کلاینت می‌فرستد. بنابراین:
+
+- هویت IP همه‌جا از `app/utils/client_ip.py` می‌آید و از `REMOTE_ADDR` اصلی (پیش از ProxyFix) خوانده می‌شود. ProxyFix فقط `x_proto`/`x_host` را اعمال می‌کند (`x_for=0`).
+- `X-Forwarded-For` و `X-Real-IP` فقط وقتی خوانده می‌شوند که همتای اصلی loopback/خصوصی **و** در `VINOR_TRUSTED_PROXIES` باشد (آدرس یا CIDR با ویرگول؛ کلیدواژه‌های `loopback` و `private` هم مجازند). پیش‌فرض: خالی، یعنی به هیچ پروکسی اعتماد نمی‌شود.
+- اگر پشت یک پروکسی معکوس واقعی روی همان ماشین هستید (همتا `127.0.0.1`)، بدون این متغیر همهٔ کلاینت‌ها یک سطل می‌گیرند؛ هدر `X-RateLimit-Peer: private` روی `/probot/healthz` این وضعیت را نشان می‌دهد. آن‌وقت `VINOR_TRUSTED_PROXIES=127.0.0.1` را بگذارید.

@@ -1629,7 +1629,8 @@ def track_online_partner():
                     display_name = (prof.get('name') or prof.get('full_name') or '').strip() or None
             except Exception:
                 pass
-            _defer_online_partner_ping(phone, display_name, request.remote_addr or 'نامشخص')
+            from app.utils.client_ip import client_ip_from_request as _vinor_client_ip
+            _defer_online_partner_ping(phone, display_name, _vinor_client_ip(request) or 'نامشخص')
 
         plus_ping_ts = session.get('_plus_lifecycle_sms_ts') or 0
         if now_ts - float(plus_ping_ts) >= 21600:
