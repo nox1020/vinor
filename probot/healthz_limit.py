@@ -1,7 +1,10 @@
 # -*- coding: utf-8 -*-
 """سقف نرخ مشترک /probot/healthz بین ورکرهای Passenger/LSAPI.
 
-شمارنده در sqlite WAL است. مسیر اصلی همیشه مطلق و لنگرشده به ریشهٔ اپ است
+شمارنده در sqlite با journal_mode=DELETE است (نه WAL): روی cPanel/CageFS
+فایل -shm حالت WAL بین ورکرهای LSAPI لزوماً مشترک نیست و هر پروسس شمارندهٔ
+جدا می‌بیند. هر درخواست اتصال تازه، BEGIN IMMEDIATE، و UPSERT است؛ شمارش
+در حافظهٔ پروسس کش نمی‌شود. مسیر اصلی همیشه مطلق و لنگرشده به ریشهٔ اپ است
 (<app>/instance/probot/healthz_ratelimit.db)، نه cwd. اگر آن فایل قابل‌نوشتن
 نباشد، مسیر پشتیبان هم مطلق و مشترک است ($HOME/.vinor/ یا <app>/instance/)،
 نه tempfile.gettempdir() (در LSAPI اغلب tmp جدا برای هر ورکر است).
@@ -14,6 +17,7 @@ IP یا راز). هدر X-RateLimit-Store یکی از primary / fallback / none 
 """
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import logging
 import os
@@ -62,6 +66,8 @@ class RateResult:
     remaining: Optional[int]
     limit: int = IP_LIMIT
     store: str = "none"  # primary | fallback | none — never a filesystem path
+    key_fp: str = ""     # 8 hex; sha256(daily_salt + key), never the raw IP
+    worker_fp: str = ""  # 6 hex; sha256(salt + pid), never the raw pid
 
 
 def app_root() -> Path:
@@ -247,37 +253,101 @@ def _log_fallback() -> None:
     _LOG.warning("healthz rate limiter is using a fallback store")
 
 
-def _count_in(path: str, ip_key: str, window: int) -> Optional[RateResult]:
-    conn = sqlite3.connect(path, timeout=CONNECT_TIMEOUT_SEC, isolation_level=None)
+def daily_salt(now: Optional[float] = None) -> bytes:
+    """نمک روزانهٔ مشترک بین ورکرها. از SECRET_KEY یا فایل مشترک در store_dir."""
+    ts = now if now is not None else time.time()
+    day = time.strftime("%Y-%m-%d", time.gmtime(ts))
+    secret = (os.environ.get("SECRET_KEY") or "").encode("utf-8")
+    if secret:
+        return hashlib.sha256(b"vinor-healthz-rl:" + secret + b":" + day.encode("ascii")).digest()
     try:
+        path = store_dir() / f".rl_salt_{day}"
+        if path.is_file():
+            data = path.read_bytes()
+            if data:
+                return hashlib.sha256(data).digest()
+        raw = os.urandom(32)
+        fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         try:
-            conn.execute("PRAGMA journal_mode=WAL")
-        except sqlite3.Error:
+            os.write(fd, raw)
+        finally:
+            os.close(fd)
+        return hashlib.sha256(raw).digest()
+    except FileExistsError:
+        try:
+            data = (store_dir() / f".rl_salt_{day}").read_bytes()
+            if data:
+                return hashlib.sha256(data).digest()
+        except OSError:
             pass
+    except OSError:
+        pass
+    return hashlib.sha256(b"vinor-healthz-rl-day:" + day.encode("ascii")).digest()
+
+
+def fingerprints(ip_key: str, now: Optional[float] = None) -> tuple[str, str]:
+    """(X-RateLimit-Key, X-RateLimit-Worker) — فقط هش؛ بدون IP و بدون pid."""
+    salt = daily_salt(now)
+    key_fp = hashlib.sha256(salt + b"\x00key\x00" + (ip_key or "?").encode("utf-8")).hexdigest()[:8]
+    worker_fp = hashlib.sha256(salt + b"\x00pid\x00" + str(os.getpid()).encode("ascii")).hexdigest()[:6]
+    return key_fp, worker_fp
+
+
+def _connect(path: str) -> sqlite3.Connection:
+    """اتصال تازه و خصوصی؛ بدون کش مشترک بین پروسس‌ها."""
+    uri = Path(path).resolve().as_posix()
+    try:
+        conn = sqlite3.connect(
+            f"file:{uri}?mode=rwc&cache=private",
+            uri=True,
+            timeout=CONNECT_TIMEOUT_SEC,
+            isolation_level=None,
+        )
+    except sqlite3.Error:
+        conn = sqlite3.connect(path, timeout=CONNECT_TIMEOUT_SEC, isolation_level=None)
+    return conn
+
+
+def _upsert_n(conn: sqlite3.Connection, key: str, window: int) -> int:
+    """یک UPSERT اتمی؛ ترجیح با RETURNING، وگرنه SELECT در همان تراکنش."""
+    try:
+        row = conn.execute(
+            "INSERT INTO hits(key, window, n) VALUES(?, ?, 1) "
+            "ON CONFLICT(key, window) DO UPDATE SET n = n + 1 "
+            "RETURNING n",
+            (key, window),
+        ).fetchone()
+        if row:
+            return int(row[0])
+    except sqlite3.Error:
+        pass
+    conn.execute(
+        "INSERT INTO hits(key, window, n) VALUES(?, ?, 1) "
+        "ON CONFLICT(key, window) DO UPDATE SET n = n + 1",
+        (key, window),
+    )
+    row = conn.execute(
+        "SELECT n FROM hits WHERE key = ? AND window = ?",
+        (key, window),
+    ).fetchone()
+    return int(row[0]) if row else 1
+
+
+def _count_in(path: str, ip_key: str, window: int) -> Optional[RateResult]:
+    conn = _connect(path)
+    try:
         conn.execute(f"PRAGMA busy_timeout={BUSY_MS}")
         conn.execute("PRAGMA synchronous=NORMAL")
+        # DELETE: قفل روی خود فایل است؛ به -shm مشترک بین ورکرها وابسته نیست.
+        try:
+            conn.execute("PRAGMA journal_mode=DELETE")
+        except sqlite3.Error:
+            pass
         conn.execute(_SCHEMA)
         conn.execute("BEGIN IMMEDIATE")
-        conn.execute(
-            "INSERT INTO hits(key, window, n) VALUES(?, ?, 1) "
-            "ON CONFLICT(key, window) DO UPDATE SET n = n + 1",
-            (ip_key, window),
-        )
-        conn.execute(
-            "INSERT INTO hits(key, window, n) VALUES(?, ?, 1) "
-            "ON CONFLICT(key, window) DO UPDATE SET n = n + 1",
-            ("*", window),
-        )
-        ip_n = conn.execute(
-            "SELECT n FROM hits WHERE key = ? AND window = ?",
-            (ip_key, window),
-        ).fetchone()
-        glob_n = conn.execute(
-            "SELECT n FROM hits WHERE key = ? AND window = ?",
-            ("*", window),
-        ).fetchone()
-        used = int(ip_n[0]) if ip_n else 1
-        over = used > IP_LIMIT or (glob_n is not None and int(glob_n[0]) > GLOBAL_LIMIT)
+        used = _upsert_n(conn, ip_key, window)
+        glob_n = _upsert_n(conn, "*", window)
+        over = used > IP_LIMIT or glob_n > GLOBAL_LIMIT
         if window % 3 == 0:
             try:
                 conn.execute("DELETE FROM hits WHERE window < ?", (window - 2,))
@@ -303,6 +373,7 @@ def rate_check(ip: str, now: Optional[float] = None) -> RateResult:
             now = _force_now if _force_now is not None else time.time()
         window = _window(now)
         ip_key = normalize_ip_key(ip or "?") or "?"
+        key_fp, worker_fp = fingerprints(ip_key, now)
         paths = candidate_paths()
         for index, path in enumerate(paths):
             try:
@@ -319,12 +390,25 @@ def rate_check(ip: str, now: Optional[float] = None) -> RateResult:
                     remaining=result.remaining,
                     limit=result.limit,
                     store=store,
+                    key_fp=key_fp,
+                    worker_fp=worker_fp,
                 )
         _log_fail_open()
-        return RateResult(ok=True, counted=False, remaining=None, limit=IP_LIMIT, store="none")
+        return RateResult(
+            ok=True, counted=False, remaining=None, limit=IP_LIMIT, store="none",
+            key_fp=key_fp, worker_fp=worker_fp,
+        )
     except Exception:
         _log_fail_open()
-        return RateResult(ok=True, counted=False, remaining=None, limit=IP_LIMIT, store="none")
+        try:
+            ip_key = normalize_ip_key(ip or "?") or "?"
+            key_fp, worker_fp = fingerprints(ip_key, now)
+        except Exception:
+            key_fp, worker_fp = "", ""
+        return RateResult(
+            ok=True, counted=False, remaining=None, limit=IP_LIMIT, store="none",
+            key_fp=key_fp, worker_fp=worker_fp,
+        )
 
 
 def rate_ok(ip: str, now: Optional[float] = None) -> bool:

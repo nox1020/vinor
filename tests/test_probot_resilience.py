@@ -899,6 +899,100 @@ def test_healthz_key_normalization_is_stable():
     assert client_ip("::ffff:198.51.100.7", "203.0.113.1") == "198.51.100.7"
 
 
+
+def test_healthz_sqlite_uses_delete_journal_not_wal(pdata, monkeypatch):
+    """شمارنده روی journal_mode=DELETE است تا -shm بین ورکرها لازم نباشد."""
+    import sqlite3
+
+    from probot.healthz_limit import db_path, rate_ok
+
+    monkeypatch.setattr("probot.healthz_limit._force_now", 1_700_000_400.0)
+    assert rate_ok("198.51.100.60") is True
+    path = db_path()
+    mode = sqlite3.connect(path).execute("PRAGMA journal_mode").fetchone()[0]
+    assert mode.lower() == "delete"
+    assert not Path(path + "-wal").exists()
+    assert not Path(path + "-shm").exists()
+
+
+def test_healthz_diagnostic_headers_do_not_leak_ip_or_pid(pdata, monkeypatch):
+    from flask import Flask
+
+    from probot import healthz_limit
+    from probot import web_app
+
+    monkeypatch.setattr(web_app, "_HEALTHZ_CACHE", {"ts": 0.0, "body": None})
+    monkeypatch.setattr(healthz_limit, "_force_now", 1_700_000_460.0)
+    app = Flask(__name__)
+    app.register_blueprint(web_app.bp)
+    client = app.test_client()
+    ip = "198.51.100.70"
+    first = client.get("/probot/healthz", environ_base={"REMOTE_ADDR": ip})
+    second = client.get("/probot/healthz", environ_base={"REMOTE_ADDR": ip})
+    other = client.get("/probot/healthz", environ_base={"REMOTE_ADDR": "198.51.100.71"})
+    assert first.status_code == 200
+    key = first.headers["X-RateLimit-Key"]
+    worker = first.headers["X-RateLimit-Worker"]
+    assert len(key) == 8 and all(c in "0123456789abcdef" for c in key)
+    assert len(worker) == 6 and all(c in "0123456789abcdef" for c in worker)
+    raw = first.get_data(as_text=True) + "".join(first.headers.values())
+    assert ip not in raw
+    assert "198.51.100" not in raw
+    assert str(os.getpid()) not in first.headers["X-RateLimit-Worker"]
+    assert str(os.getpid()) not in first.headers["X-RateLimit-Key"]
+    # همان کلاینت: کلید و ورکر ثابت؛ Remaining کم می‌شود
+    assert second.headers["X-RateLimit-Key"] == key
+    assert second.headers["X-RateLimit-Worker"] == worker
+    assert int(second.headers["X-RateLimit-Remaining"]) == int(first.headers["X-RateLimit-Remaining"]) - 1
+    # کلاینت دیگر: کلید متفاوت، همان ورکر
+    assert other.headers["X-RateLimit-Key"] != key
+    assert other.headers["X-RateLimit-Worker"] == worker
+    assert other.headers["X-RateLimit-Store"] == "primary"
+
+
+def test_healthz_key_shared_worker_distinct_across_processes(pdata):
+    """دو پروسس برای یک IP یک Key دارند، Worker متفاوت است، و شمارنده مشترک می‌ماند."""
+    now = 1_700_000_520.0
+
+    def _worker(repo, data_dir, ip, n, clock, q, secret):
+        import os
+        import sys
+        import traceback
+        sys.path.insert(0, repo)
+        os.environ["PROBOT_DATA_DIR"] = data_dir
+        os.environ["SECRET_KEY"] = secret
+        try:
+            from probot.healthz_limit import fingerprints, normalize_ip_key, rate_ok
+            key_fp, worker_fp = fingerprints(normalize_ip_key(ip), clock)
+            allowed = denied = 0
+            for _ in range(n):
+                if rate_ok(ip, now=clock):
+                    allowed += 1
+                else:
+                    denied += 1
+            q.put((allowed, denied, key_fp, worker_fp, None))
+        except Exception:
+            q.put((0, 0, "", "", traceback.format_exc()))
+
+    secret = os.environ.get("SECRET_KEY") or "pytest-dummy-secret-key"
+    q = multiprocessing.Queue()
+    p1 = multiprocessing.Process(target=_worker, args=(REPO, str(pdata), "198.51.100.80", 20, now, q, secret))
+    p2 = multiprocessing.Process(target=_worker, args=(REPO, str(pdata), "198.51.100.80", 11, now, q, secret))
+    p1.start()
+    p2.start()
+    p1.join(timeout=10)
+    p2.join(timeout=10)
+    assert p1.exitcode == 0 and p2.exitcode == 0
+    r1 = q.get(timeout=2)
+    r2 = q.get(timeout=2)
+    assert r1[4] is None, r1[4]
+    assert r2[4] is None, r2[4]
+    assert r1[2] == r2[2] and len(r1[2]) == 8  # same Key
+    assert r1[3] != r2[3] and len(r1[3]) == 6  # different Worker
+    assert r1[0] + r2[0] == 30
+    assert r1[1] + r2[1] == 1
+
+
 # ------------------------------------------------------------------ ladder after restart
 @pytest.fixture
 def bot_module(tmp_path, monkeypatch):
