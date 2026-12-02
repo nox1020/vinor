@@ -152,11 +152,15 @@ def test_journal_survives_server_that_deletes_on_delivery(tmp_path):
     async def handler(upd):
         seen.append(upd.update_id)
 
+    # توقف به‌محض دیده‌شدن ۴۱ و ۴۲، getUpdates را قبل از ثبت offset قطع می‌کرد.
+    # تا ۵ ثانیه صبر کن تا خودِ poller بعد از تخلیهٔ ژورنال offset را ثبت کند.
     asyncio.run(_run_until(
         _poller(store, PollStatus(str(tmp_path)), bot, handler, asyncio.Event()),
-        lambda: len(seen) >= 2,
+        lambda: 43 in bot.offsets,
+        limit=5.0,
     ))
     assert seen == [41, 42]
+    assert bot.offsets, "offset was never recorded after journal drain"
     assert bot.offsets[0] == 43  # بعد از تخلیهٔ ژورنال از offset درست ادامه می‌دهد
 
 
@@ -420,8 +424,11 @@ def test_maybe_autostart_logs_instead_of_swallowing(pdata, monkeypatch, caplog):
 
     monkeypatch.setenv("PROBOT_AUTOSTART", "1")
     monkeypatch.setenv("PROBOT_BALE_TOKEN", "111:env-token")
-    monkeypatch.setattr(runner, "_last_autostart_check", 0.0)
-    monkeypatch.setattr(runner, "_last_autostart_error_log", 0.0)
+    # خط مبنا باید بیش از ۳۰۰ ثانیه پشت monotonic باشد. روی رانر تازه
+    # time.monotonic() نزدیک صفر است و مقدار ۰.۰ هنوز داخل پنجرهٔ سرکوب است.
+    now = time.monotonic()
+    monkeypatch.setattr(runner, "_last_autostart_check", now - runner.AUTOSTART_INTERVAL_SEC - 1.0)
+    monkeypatch.setattr(runner, "_last_autostart_error_log", now - 301.0)
 
     def boom():
         raise RuntimeError("spawn failed")
