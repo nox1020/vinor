@@ -1369,6 +1369,12 @@ def _healthz_apply_rate_headers(resp, result) -> None:
     if store not in ("primary", "fallback", "none"):
         store = "none"
     resp.headers["X-RateLimit-Store"] = store
+    key_fp = getattr(result, "key_fp", "") or ""
+    worker_fp = getattr(result, "worker_fp", "") or ""
+    if len(key_fp) == 8 and all(c in "0123456789abcdef" for c in key_fp):
+        resp.headers["X-RateLimit-Key"] = key_fp
+    if len(worker_fp) == 6 and all(c in "0123456789abcdef" for c in worker_fp):
+        resp.headers["X-RateLimit-Worker"] = worker_fp
     resp.headers["X-LiteSpeed-Cache-Control"] = "no-cache"
 
 
