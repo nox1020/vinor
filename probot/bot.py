@@ -67,6 +67,8 @@ from .runtime_guard import (
     start_or_replace_scheduler,
     write_heartbeat,
 )
+from .polling import Backoff, DurablePoller, PollStatus, classify_error
+from .state_store import STATE_DB_NAME, StateStore
 
 
 def _configure_telegram_poll_log_throttle(interval_sec: float = 90.0):
@@ -522,6 +524,12 @@ def _new_scheduler() -> AsyncIOScheduler:
 
 scheduler = _new_scheduler()
 _loop_lag_watchdog: LoopLagWatchdog | None = None
+# [resilience] offset بله، ژورنال آپدیت‌ها و زمان آخرین نردبان — ماندگار بعد از ری‌استارت/دیپلوی
+STATE = StateStore(os.path.join(_PROJECT_ROOT, STATE_DB_NAME))
+POLL_STATUS = PollStatus(_PROJECT_ROOT)
+_POLLER: "DurablePoller | None" = None
+_ASYNC_STOP: "asyncio.Event | None" = None
+_RESUME_LADDER_CHATS: list[int] = []
 aux_processes: list[subprocess.Popen] = []
 BOT_LOCK_FILE = os.path.join(_PROJECT_ROOT, ".bot.lock")
 BALE_STATUS_FILE = os.path.join(_PROJECT_ROOT, "bale_status.json")
@@ -529,6 +537,10 @@ BALE_STATUS_FILE = os.path.join(_PROJECT_ROOT, "bale_status.json")
 # API بله (Bot API سازگار با کتابخانهٔ python-telegram-bot)
 BALE_BOT_API_BASE_URL = "https://tapi.bale.ai/bot"
 BALE_BOT_FILE_BASE_URL = "https://tapi.bale.ai/file/bot"
+# فقط برای شبیه‌سازی محلی (سرور بلهٔ قلابی در تست‌ها)؛ روی هاست تنظیم نکنید.
+if (os.environ.get("PROBOT_BALE_API_BASE_URL") or "").strip():
+    BALE_BOT_API_BASE_URL = os.environ["PROBOT_BALE_API_BASE_URL"].strip()
+    BALE_BOT_FILE_BASE_URL = (os.environ.get("PROBOT_BALE_FILE_BASE_URL") or BALE_BOT_API_BASE_URL).strip()
 
 # Long polling: پیش‌فرض httpx برای getUpdates فقط read≈5s است؛ اگر timeout بلندتر از آن باشد
 # هر چند ثانیه یک‌بار TimedOut می‌خورید و اتصال «قطع/وصل» دیده می‌شود.
@@ -543,8 +555,16 @@ def get_bot():
     return application_instance.bot
 
 
+_LAST_BALE_STATUS: tuple | None = None
+
+
 def update_bale_status(state: str, detail: str = ""):
     """ثبت وضعیت اتصال بله برای نمایش در پنل وب"""
+    global _LAST_BALE_STATUS
+    key = (state, str(detail or ""))
+    if key == _LAST_BALE_STATUS and state == "connected":
+        return
+    _LAST_BALE_STATUS = key
     try:
         detail = str(detail or "")
         _tok = getattr(Datas, "token", None)
@@ -1572,6 +1592,11 @@ async def shoro(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def auto_start_nardeban(chatid):
     """تابع برای شروع خودکار نردبان در ساعت مشخص شده"""
     try:
+        # [resilience] ثبت «امروز اجرا شد» تا جبران بعد از ری‌استارت آن را تکرار نکند
+        try:
+            STATE.mark_auto_start(int(chatid), now_tehran().date().isoformat())
+        except Exception as e:
+            print(f"⚠️ ثبت شروع خودکار: {e}")
         # بررسی اینکه آیا دوره تکرار هنوز فعال است
         if not is_repeat_period_active():
             print(f"⚠️ [auto_start] دوره تکرار برای کاربر {chatid} به پایان رسیده - شروع خودکار انجام نمی‌شود")
@@ -3939,6 +3964,26 @@ def _remove_local_sendnardeban_jobs(chatid):
 
 
 async def sendNardeban(chatid):
+    """[resilience] زمان شروع/پایان هر اجرای نردبان ماندگار می‌شود تا بعد از ری‌استارت
+    اجرای بعدی نه دوباره انجام شود و نه جا بماند."""
+    active = False
+    try:
+        active = bool(curd.getJob(chatid=chatid))
+        if active:
+            STATE.ladder_started(int(chatid))
+    except Exception as e:
+        print(f"⚠️ ثبت زمان نردبان: {e}")
+    try:
+        return await _sendNardeban_impl(chatid)
+    finally:
+        if active:
+            try:
+                STATE.ladder_finished(int(chatid))
+            except Exception:
+                pass
+
+
+async def _sendNardeban_impl(chatid):
     try:
         # اگر job اصلی نردبان برای این کاربر حذف شده باشد، اجرای فرعی/مانده را متوقف کن
         # این حالت مخصوصاً برای نردبان نوع 4 مهم است که jobهای date جانبی ایجاد می‌کند.
@@ -4498,6 +4543,8 @@ def _application_builder_bale_core():
         .get_updates_write_timeout(25.0)
         .get_updates_pool_timeout(20.0)
         .job_queue(None)
+        # [resilience] Updater خود PTB offset را فقط در حافظه نگه می‌دارد؛ polling با DurablePoller است
+        .updater(None)
     )
 
 
@@ -4573,6 +4620,8 @@ def clear_stale_job_rows_on_process_start():
         cur = conn.cursor()
         cur.execute("SELECT chatid, jobid FROM jobs")
         rows = cur.fetchall()
+        # [resilience] این چت‌ها قبل از توقف نردبان فعال داشتند؛ on_startup ادامه‌شان می‌دهد
+        _RESUME_LADDER_CHATS[:] = [int(r[0]) for r in rows if r and r[0] is not None]
         if rows:
             cur.execute("DELETE FROM jobs")
             conn.commit()
@@ -4598,21 +4647,14 @@ async def _runtime_pulse():
     the process keeps running and holds the flock, so cron/autostart think
     it is healthy and the bot looks completely stopped.
     """
+    poller = _POLLER
+    if poller is not None and not _STOP_REQUESTED:
+        idle = time.time() - float(poller.last_activity or 0)
+        if idle > POLLER_STALL_SEC:
+            # heartbeat را تازه نکن تا ensure/کران پروسهٔ گیرکرده را عوض کند
+            print(f"⚠️ حلقهٔ polling {idle:.0f} ثانیه فعالیت نداشته؛ heartbeat تازه نمی‌شود.")
+            return
     _pulse_heartbeat("ok")
-    app = application_instance
-    if app is None or _STOP_REQUESTED or not app.running:
-        return
-    updater = app.updater
-    if not polling_task_has_died(updater):
-        return
-    exc = polling_task_done_exception(updater)
-    print(f"⚠️ polling task بله پایان یافت ({exc!r}); تلاش مجدد supervisor...")
-    update_bale_status("retrying", "polling task ended")
-    _pulse_heartbeat("polling-died")
-    try:
-        app.stop_running()
-    except Exception as e:
-        print(f"⚠️ stop_running: {e}")
 
 
 def _on_event_loop_frozen(lag_limit: float) -> None:
@@ -4637,6 +4679,130 @@ def _ensure_loop_lag_watchdog(loop: asyncio.AbstractEventLoop) -> None:
 def _bind_scheduler(loop: asyncio.AbstractEventLoop) -> None:
     global scheduler
     scheduler = start_or_replace_scheduler(scheduler, factory=_new_scheduler, loop=loop)
+
+
+async def _stop_natural_flow_notice(chatid):
+    """هم‌ارز stop_natural_flow داخل startNardebanDasti (برای ادامه بعد از ری‌استارت)."""
+    await bot_send_message(chat_id=chatid, text="🕐 ساعت توقف خودکار رسیده است. لطفاً در صورت نیاز دستی توقف کنید.")
+
+
+def ladder_next_run_at(*, now: float, last_started: float | None, interval_minutes: float) -> float:
+    """زمان اجرای بعدی نردبان بعد از ری‌استارت.
+
+    - اگر آخرین اجرا معلوم است: last_started + interval (اگر گذشته، ۱۰ ثانیهٔ بعد؛ یعنی
+      اجراهای جامانده فقط یک بار جبران می‌شوند، نه چند بار).
+    - اگر معلوم نیست (اولین دیپلوی بعد از مهاجرت): یک interval کامل صبر می‌کند تا دوبار نشود.
+    """
+    step = max(60.0, float(interval_minutes or 5) * 60.0)
+    if last_started is None:
+        return now + step
+    return max(now + 10.0, float(last_started) + step)
+
+
+async def resume_ladder_after_restart(chatid: int) -> str:
+    """نردبانی را که قبل از ری‌استارت فعال بوده بی‌صدا دوباره زمان‌بندی می‌کند.
+
+    خروجی: resumed | stopped (ساعت توقف در زمان خاموشی گذشته بود) | skipped
+    """
+    chatid = int(chatid)
+    try:
+        manage = curd.getManage(chatid=chatid)
+    except Exception:
+        manage = None
+    if not manage or manage[0] != 1 or not is_repeat_period_active():
+        return "skipped"
+    if is_stop_time_in_past() or not is_today_active_weekday():
+        # توقف خودکار وقتی ربات خاموش بود باید اجرا می‌شد؛ همان کار را الان انجام بده
+        await remJob(scheduler, "", chatid)
+        return "stopped"
+    nardeban_type = manage[3] if len(manage) > 3 else 1
+    interval_minutes = manage[5] if len(manage) > 5 and manage[5] else 5
+    stop_cfg = get_stop_time_from_config()
+    extras = _cron_weekday_kwargs_tehran()
+    last = STATE.ladder_last_started(chatid)
+    now_ts = time.time()
+    if nardeban_type == 4:
+        nf_lo, nf_hi = natural_flow_range_minutes_from_manage_row(manage)
+        first_at = ladder_next_run_at(now=now_ts, last_started=last, interval_minutes=nf_lo)
+        curd.addJob(chatid=chatid, job=f"natural_{chatid}")
+        if stop_cfg is not None:
+            scheduler.add_job(
+                _stop_natural_flow_notice, trigger="cron", args=[chatid],
+                hour=stop_cfg[0], minute=stop_cfg[1], timezone=TEHRAN_TZ,
+                id=f"auto_stop_{chatid}_natural", replace_existing=True, **extras,
+            )
+        scheduler.add_job(
+            sendNardeban, "date", args=[chatid],
+            run_date=datetime.fromtimestamp(first_at, TEHRAN_TZ), timezone=TEHRAN_TZ,
+        )
+    else:
+        first_at = ladder_next_run_at(now=now_ts, last_started=last, interval_minutes=interval_minutes)
+        _remove_local_sendnardeban_jobs(chatid)
+        job = scheduler.add_job(
+            sendNardeban, "interval", args=[chatid], minutes=interval_minutes,
+            jitter=nardeban_interval_jitter_seconds(interval_minutes),
+            next_run_time=datetime.fromtimestamp(first_at, TEHRAN_TZ),
+        )
+        curd.addJob(chatid=chatid, job=job.id)
+        if stop_cfg is not None:
+            scheduler.add_job(
+                remJob, trigger="cron", args=[scheduler, job.id, chatid],
+                hour=stop_cfg[0], minute=stop_cfg[1], timezone=TEHRAN_TZ,
+                id=f"auto_stop_{chatid}_{job.id}", replace_existing=True, **extras,
+            )
+    wait = int(first_at - now_ts)
+    print(f"♻️ نردبان چت {chatid} بعد از ری‌استارت ادامه یافت؛ اجرای بعدی حدود {wait} ثانیهٔ دیگر.")
+    return "resumed"
+
+
+async def resume_ladders_after_restart() -> dict:
+    out: dict = {}
+    chats = list(dict.fromkeys(_RESUME_LADDER_CHATS))
+    _RESUME_LADDER_CHATS.clear()
+    for chatid in chats:
+        try:
+            out[chatid] = await resume_ladder_after_restart(chatid)
+        except Exception as e:
+            out[chatid] = "error"
+            print(f"⚠️ ادامهٔ نردبان چت {chatid}: {e}")
+    return out
+
+
+async def catch_up_auto_start() -> dict:
+    """اگر ربات در ساعت شروع خودکار امروز خاموش بود، یک بار (و فقط یک بار) جبران می‌کند."""
+    out: dict = {}
+    start_cfg = get_start_time_from_config()
+    if start_cfg is None:
+        return out
+    now = now_tehran()
+    day = now.date().isoformat()
+    start_today = now.replace(hour=start_cfg[0], minute=start_cfg[1], second=0, microsecond=0)
+    targets = [int(a) for a in get_auto_start_target_admin_ids()]
+    if STATE.get_flag("auto_start_seeded") is None:
+        # اولین اجرای نسخهٔ جدید: سابقه‌ای نداریم؛ برای امروز جبران نکن (شاید کاربر دستی متوقف کرده)
+        if now >= start_today:
+            for chatid in targets:
+                STATE.mark_auto_start(chatid, day)
+        STATE.set_flag("auto_start_seeded", day)
+        return {c: "seeded" for c in targets}
+    if now < start_today or not is_today_active_weekday() or is_stop_time_in_past():
+        return out
+    for chatid in targets:
+        if STATE.auto_start_done(chatid, day):
+            out[chatid] = "done"
+            continue
+        try:
+            if curd.getJob(chatid=chatid):
+                STATE.mark_auto_start(chatid, day)
+                out[chatid] = "active"
+                continue
+        except Exception:
+            pass
+        print(f"♻️ شروع خودکار امروز برای چت {chatid} جا مانده بود؛ جبران می‌شود.")
+        STATE.mark_auto_start(chatid, day)  # قبل از اجرا: کرش وسط کار هم تکرارش نمی‌کند
+        await auto_start_nardeban(chatid)
+        out[chatid] = "caught_up"
+    return out
 
 
 async def on_startup(application: Application):
@@ -4673,12 +4839,22 @@ async def on_startup(application: Application):
     except Exception as e:
         print(f"⚠️ خطا در ثبت resync شروع خودکار: {e}")
     try:
+        resumed = await resume_ladders_after_restart()
+        if resumed:
+            print(f"♻️ نتیجهٔ ادامهٔ نردبان‌ها: {resumed}")
+        caught = await catch_up_auto_start()
+        if caught:
+            print(f"♻️ جبران شروع خودکار: {caught}")
+    except Exception as e:
+        print(f"⚠️ ادامهٔ کارهای زمان‌بندی‌شده بعد از ری‌استارت: {e}")
+    try:
         if register_inprocess_web_commands():
             print("✅ صف فرمان‌های پنل وب داخل پروسهٔ ربات فعال شد.")
     except Exception as e:
         print(f"⚠️ خطا در ثبت صف فرمان‌های پنل: {e}")
     try:
-        await asyncio.to_thread(write_divar_payment_check)
+        # [resilience] در پس‌زمینه؛ polling بعد از ری‌استارت منتظر شبکهٔ دیوار نمی‌ماند
+        asyncio.get_running_loop().run_in_executor(None, write_divar_payment_check)
     except Exception as e:
         print(f"⚠️ بررسی دسترسی پرداخت دیوار: {e}")
     try:
@@ -4790,13 +4966,8 @@ async def bot_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
         return
     if isinstance(err, InvalidToken):
         print("⚠️ InvalidToken از API بله (ممکن است موقتی باشد)؛ supervisor دوباره تلاش می‌کند.")
-        update_bale_status("retrying", "invalid token")
-        app = application_instance
-        if app is not None and app.running and not _STOP_REQUESTED:
-            try:
-                app.stop_running()
-            except Exception:
-                pass
+        update_bale_status("unauthorized", "invalid token")
+        POLL_STATUS.failed("unauthorized")
         return
     if isinstance(err, (NetworkError, TimedOut)):
         print(f"⚠️ خطای شبکه بله: {err}")
@@ -4811,15 +4982,80 @@ def run_bot_once():
     print("🤖 در حال راه‌اندازی ربات بله...")
     print("=" * 50)
     application = build_application()
-    application.run_polling(
-        poll_interval=0.0,
-        timeout=BALE_LONG_POLL_TIMEOUT_SEC,
-        # پیش‌فرض PTB: -1 = تلاش بی‌نهایت در بوت‌استرپ؛ مقدار ۳ باعث شکست زودهنگام می‌شد
-        bootstrap_retries=-1,
-        close_loop=False,
-        # [vinor] سیگنال توقف را serve() مدیریت می‌کند تا حلقهٔ supervisor دوباره بالا نیاید
-        stop_signals=None,
-    )
+    # همان loop در تلاش‌های بعدی supervisor استفاده می‌شود (scheduler به آن بسته است)
+    try:
+        loop = asyncio.get_event_loop()
+        if loop.is_closed():
+            raise RuntimeError("closed")
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+    loop.run_until_complete(_run_application_durable(application))
+
+
+POLLER_STALL_SEC = 240.0
+
+
+async def _run_application_durable(application: Application) -> None:
+    """initialize → post_init → start → DurablePoller → stop → post_shutdown → shutdown.
+
+    همان مراحل run_polling، ولی offset و آپدیت‌های نیمه‌کاره در probot_state.db ماندگارند.
+    """
+    global _POLLER, _ASYNC_STOP
+    import signal as _signal
+
+    loop = asyncio.get_running_loop()
+    _ASYNC_STOP = asyncio.Event()
+    if _STOP_REQUESTED:
+        _ASYNC_STOP.set()
+    for sig in (_signal.SIGTERM, _signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, _request_stop)
+        except (NotImplementedError, RuntimeError, ValueError):
+            pass
+    started = False
+    try:
+        await application.initialize()
+        if application.post_init:
+            await application.post_init(application)
+        await application.start()
+        started = True
+        _POLLER = DurablePoller(
+            bot=application.bot,
+            process_update=application.process_update,
+            store=STATE,
+            status=POLL_STATUS,
+            stop_event=_ASYNC_STOP,
+            decode=lambda data: Update.de_json(data, application.bot),
+            encode=lambda upd: upd.to_dict(),
+            long_poll_timeout=BALE_LONG_POLL_TIMEOUT_SEC,
+            on_activity=lambda: None,
+            on_state=update_bale_status,
+        )
+        await _POLLER.run()
+    finally:
+        _POLLER = None
+        if started and application.running:
+            try:
+                await application.stop()
+            except Exception as e:
+                print(f"⚠️ application.stop: {e}")
+        if application.post_shutdown:
+            try:
+                await application.post_shutdown(application)
+            except Exception as e:
+                print(f"⚠️ post_shutdown: {e}")
+        try:
+            await application.shutdown()
+        except Exception as e:
+            print(f"⚠️ application.shutdown: {e}")
+        for sig in (_signal.SIGTERM, _signal.SIGINT):
+            try:
+                loop.remove_signal_handler(sig)
+                # remove_signal_handler پیش‌فرض سیستم را برمی‌گرداند؛ در فاصلهٔ backoff هم خروج تمیز بماند
+                _signal.signal(sig, lambda signum, frame: _request_stop())
+            except Exception:
+                pass
 
 
 def _supervisor_wait(seconds: float) -> None:
@@ -4830,12 +5066,11 @@ def _supervisor_wait(seconds: float) -> None:
 def main():
     """
     Supervisor برای ربات بله:
-    - در صورت قطعی شبکه، از برنامه خارج نمی‌شود.
-    - با backoff دوباره تلاش می‌کند.
-    - پنل وب و worker در این مدت فعال می‌مانند.
+    - در صورت قطعی شبکه، 401 یا Conflict از برنامه خارج نمی‌شود.
+    - با backoff نمایی + jitter دوباره تلاش می‌کند (polling خودش هم backoff دارد).
+    - 401 به‌صورت auth=unauthorized در poll_status.json و status دیده می‌شود.
     """
-    retry_delay = 5
-    max_retry_delay = 60
+    backoff = Backoff(base=2.0, cap=60.0)
     _configure_telegram_poll_log_throttle(90.0)
 
     while True:
@@ -4845,59 +5080,42 @@ def main():
             run_bot_once()
             if _STOP_REQUESTED:
                 return
-            print("⚠️ run_polling پایان یافت. تلاش مجدد...")
+            print("⚠️ حلقهٔ polling پایان یافت. تلاش مجدد...")
             _pulse_heartbeat("retrying")
             _supervisor_wait(2)
-            retry_delay = 5
+            backoff.reset()
+            continue
         except KeyboardInterrupt:
             raise
-        except InvalidToken as e:
-            # PTB normally kills only the polling task (see runtime pulse);
-            # initialize()/bootstrap can still raise this.
-            update_bale_status("retrying", "invalid token")
-            print(f"\n⚠️ InvalidToken از API بله (ممکن است موقتی باشد): {e}")
-            print(f"⏳ تلاش مجدد بعد از {retry_delay} ثانیه...")
-            _supervisor_wait(retry_delay)
-            retry_delay = min(retry_delay * 2, max_retry_delay)
-        except Conflict as e:
-            retry_delay = max(retry_delay, 15)
-            update_bale_status("conflict", str(e))
-            print(f"\n⚠️ Conflict: نمونه دیگری از bot در حال polling است: {e}")
-            print(f"⏳ تلاش مجدد بعد از {retry_delay} ثانیه...")
-            _supervisor_wait(retry_delay)
-            retry_delay = min(retry_delay * 2, max_retry_delay)
-        except (NetworkError, TimedOut) as e:
-            update_bale_status("retrying", str(e))
-            print(f"\n⚠️ قطعی ارتباط با بله: {e}")
-            print(f"⏳ تلاش مجدد بعد از {retry_delay} ثانیه...")
-            _supervisor_wait(retry_delay)
-            retry_delay = min(retry_delay * 2, max_retry_delay)
         except Exception as e:
-            err_text = str(e).lower()
-            if "connecterror" in err_text or "timed out" in err_text or "network" in err_text:
-                update_bale_status("retrying", str(e))
-                print(f"\n⚠️ خطای شبکه در اتصال به بله: {e}")
-                print(f"⏳ تلاش مجدد بعد از {retry_delay} ثانیه...")
-                _supervisor_wait(retry_delay)
-                retry_delay = min(retry_delay * 2, max_retry_delay)
-                continue
-
-            if "conflict" in err_text and "getupdates" in err_text:
-                retry_delay = max(retry_delay, 15)
-                update_bale_status("conflict", str(e))
-                print(f"\n⚠️ Conflict در اتصال بله: {e}")
-                print(f"⏳ تلاش مجدد بعد از {retry_delay} ثانیه...")
-                _supervisor_wait(retry_delay)
-                retry_delay = min(retry_delay * 2, max_retry_delay)
-                continue
-
-            print(f"\n❌ خطای غیرمنتظره در سرویس بله: {e}")
-            import traceback
-            traceback.print_exc()
-            update_bale_status("error", str(e))
-            print(f"⏳ تلاش مجدد بعد از {retry_delay} ثانیه...")
-            _supervisor_wait(retry_delay)
-            retry_delay = min(retry_delay * 2, max_retry_delay)
+            kind = classify_error(e)
+            if kind == "error":
+                err_text = str(e).lower()
+                if "connecterror" in err_text or "timed out" in err_text or "network" in err_text:
+                    kind = "network"
+                elif "conflict" in err_text and "getupdates" in err_text:
+                    kind = "conflict"
+            POLL_STATUS.failed(kind)
+            if kind == "unauthorized":
+                update_bale_status("unauthorized", "invalid token (401)")
+                delay = backoff.next_delay(cap=300.0)
+                print(f"\n⚠️ 401/InvalidToken از API بله؛ تلاش مجدد بعد از {delay:.0f} ثانیه.")
+            elif kind == "conflict":
+                update_bale_status("conflict", type(e).__name__)
+                delay = max(15.0, backoff.next_delay())
+                print(f"\n⚠️ Conflict: نمونه دیگری polling می‌کند؛ تلاش مجدد بعد از {delay:.0f} ثانیه.")
+            elif kind in ("network", "retry_after"):
+                update_bale_status("retrying", type(e).__name__)
+                delay = backoff.next_delay()
+                print(f"\n⚠️ قطعی ارتباط با بله ({type(e).__name__})؛ تلاش مجدد بعد از {delay:.0f} ثانیه.")
+            else:
+                print(f"\n❌ خطای غیرمنتظره در سرویس بله: {type(e).__name__}: {e}")
+                import traceback
+                traceback.print_exc()
+                update_bale_status("error", type(e).__name__)
+                delay = backoff.next_delay()
+            _pulse_heartbeat("retrying")
+            _supervisor_wait(delay)
 
 
 _STOP_REQUESTED = False
@@ -4909,19 +5127,18 @@ def _request_stop() -> None:
     global _STOP_REQUESTED
     _STOP_REQUESTED = True
     _STOP_EVENT.set()
-    app = application_instance
-    if app is None:
+    ev = _ASYNC_STOP
+    if ev is None:
         return
     try:
         loop = asyncio.get_event_loop()
         if loop.is_running():
-            loop.call_soon_threadsafe(app.stop_running)
+            loop.call_soon_threadsafe(ev.set)
             return
     except Exception:
         pass
     try:
-        if app.running:
-            app.stop_running()
+        ev.set()
     except Exception:
         pass
 

@@ -348,17 +348,50 @@ apply_tree() {
   return 0
 }
 
-# 1probot: after a healthy deploy, restart the Bale bot process so it runs the
-# new code (no-op when the bot is not configured). Never fails the deploy and
-# never logs bot output or secrets.
+# 1probot: after a healthy deploy, hand the Bale bot restart to a detached
+# background hook (python -m probot.run deploy-hook). The deploy never waits for
+# the bot: no stop timeout, no health check and no cron install runs in this
+# shell. The hook does a safe restart (SIGTERM, PROBOT_STOP_TIMEOUT_SEC=5 then
+# SIGKILL), checks status + heartbeat a few times with growing delays, installs
+# the 5-minute cron guard idempotently and writes probot_* lines to deploy.log.
+# If the bot is broken, hung or has no token, the cron guard and maybe_autostart
+# bring it back later. This function always returns 0 and only forks.
+#   PROBOT_DEPLOY_RESTART=0   skip the hook entirely
+#   PROBOT_CRON_AUTOINSTALL=0 hook does not touch crontab
 probot_restart() {
-  if [[ -f "$ROOT/probot/runner.py" ]]; then
-    if (cd "$ROOT" && timeout 60 "$VENV_PY" -m probot.run restart >/dev/null 2>&1); then
-      log_json probot_restart ok
-    else
-      log_json probot_restart failed
-    fi
+  if [[ ! -f "$ROOT/probot/runner.py" ]]; then
+    return 0
   fi
+  if [[ "${PROBOT_DEPLOY_RESTART:-1}" == "0" ]]; then
+    log_json probot_restart disabled
+    return 0
+  fi
+  if [[ ! -x "$VENV_PY" ]]; then
+    log_json probot_restart no_python
+    return 0
+  fi
+  local hook_timeout="${PROBOT_DEPLOY_HOOK_TIMEOUT:-300}"
+  local -a runner=()
+  if command -v timeout >/dev/null 2>&1; then
+    runner+=(timeout -k 5 "$hook_timeout")
+  fi
+  runner+=("$VENV_PY" -m probot.run deploy-hook)
+  # fd 9 holds deploy.lock: close it in the child so a slow hook never blocks
+  # the next deploy. stdin/stdout/stderr go to /dev/null so ssh/CI do not wait.
+  {
+    (
+      cd "$ROOT" || exit 0
+      export PROBOT_DEPLOY_LOG="$LOG_FILE"
+      export INSTANCE_PATH
+      export VINOR_VENV_PYTHON="$VENV_PY"
+      if command -v setsid >/dev/null 2>&1; then
+        setsid "${runner[@]}" </dev/null >/dev/null 2>&1 &
+      else
+        nohup "${runner[@]}" </dev/null >/dev/null 2>&1 &
+      fi
+    ) 9>&- </dev/null >/dev/null 2>&1
+  } || true
+  log_json probot_restart scheduled
   return 0
 }
 

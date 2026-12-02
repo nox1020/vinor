@@ -18,8 +18,11 @@ def register_probot(app):
             from .runner import maybe_autostart
 
             maybe_autostart()
-        except Exception:
-            pass
+        except Exception as exc:  # وینور هرگز به‌خاطر ربات نمی‌خوابد، ولی خطا بلعیده نمی‌شود
+            try:
+                app.logger.warning("probot autostart tick failed: %s", type(exc).__name__)
+            except Exception:
+                pass
         return None
 
     return bp

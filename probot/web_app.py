@@ -72,9 +72,12 @@ _DISABLED_HTML = """<!doctype html><html lang="fa" dir="rtl"><head><meta charset
 <p>توکن ربات بله و شناسهٔ ادمین تنظیم نشده‌اند. راهنما: probot/README.md</p></body></html>"""
 
 
+_PUBLIC_ENDPOINTS = _RELAY_ENDPOINTS | {"probot.healthz"}
+
+
 @bp.before_request
 def _probot_before_request():
-    if request.endpoint in _RELAY_ENDPOINTS:
+    if request.endpoint in _PUBLIC_ENDPOINTS:
         return None
     if not is_configured():
         resp = make_response(_DISABLED_HTML, 503)
@@ -1349,6 +1352,65 @@ def _relay_safe_url(url):
         return f"{p.hostname}{'/'.join(segs)}"
     except Exception:
         return "?"
+
+
+_HEALTHZ_LIMIT = 30  # درخواست در دقیقه برای هر IP
+_HEALTHZ_GLOBAL_LIMIT = 240
+_HEALTHZ_HITS: dict = {}
+_HEALTHZ_CACHE: dict = {"ts": 0.0, "body": None}
+
+
+def _healthz_rate_ok(ip: str) -> bool:
+    import time as _t
+
+    now = _t.monotonic()
+    window = now - 60.0
+    if len(_HEALTHZ_HITS) > 2048:
+        _HEALTHZ_HITS.clear()
+    for key in (ip, "*"):
+        hits = [h for h in _HEALTHZ_HITS.get(key, []) if h > window]
+        limit = _HEALTHZ_GLOBAL_LIMIT if key == "*" else _HEALTHZ_LIMIT
+        if len(hits) >= limit:
+            _HEALTHZ_HITS[key] = hits
+            return False
+        hits.append(now)
+        _HEALTHZ_HITS[key] = hits
+    return True
+
+
+@bp.route("/healthz", methods=["GET"])
+def healthz():
+    """سلامت فقط‌خواندنی ربات بله برای پایش بیرونی (بدون شل هاست).
+
+    فقط: running، healthy، heartbeat_age_sec، token_source (نام منبع)، bale_auth
+    (ok|unauthorized|unknown)، last_poll_age_sec، cron_installed. بدون توکن، pid، مسیر،
+    شماره یا دادهٔ کاربر. نرخ: ۳۰ در دقیقه برای هر IP؛ پاسخ ۵ ثانیه کش می‌شود.
+    """
+    import time as _t
+
+    from .runner import health_summary
+
+    ip = (request.remote_addr or "?")[:64]
+    if not _healthz_rate_ok(ip):
+        resp = _relay_jsonify({"error": "rate limited"})
+        resp.status_code = 429
+        resp.headers["Retry-After"] = "60"
+        return resp
+    now = _t.monotonic()
+    body = _HEALTHZ_CACHE.get("body")
+    if body is None or now - float(_HEALTHZ_CACHE.get("ts") or 0) > 5.0:
+        try:
+            body = health_summary()
+        except Exception:
+            body = {
+                "running": False, "healthy": False, "heartbeat_age_sec": None,
+                "token_source": "unknown", "bale_auth": "unknown",
+                "last_poll_age_sec": None, "cron_installed": False,
+            }
+        _HEALTHZ_CACHE.update(ts=now, body=body)
+    resp = _relay_jsonify(body)
+    resp.status_code = 200
+    return resp
 
 
 @bp.route("/divar-relay/health", methods=["GET"])
