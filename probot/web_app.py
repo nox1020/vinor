@@ -11,7 +11,7 @@ from flask import Blueprint, Flask, flash, get_flashed_messages, make_response, 
 from .curds import CreateDB, curdCommands, natural_flow_range_minutes_from_manage_row
 from .dapi import api as DivarApi, pack_login_cookie
 from .loadConfig import configBot
-from .healthz_limit import IP_LIMIT as _HEALTHZ_LIMIT, client_ip_from_request as _healthz_client_ip, rate_check as _healthz_rate_check
+from .healthz_limit import IP_LIMIT as _HEALTHZ_LIMIT, client_ip_from_request as _healthz_client_ip, rate_check as _healthz_rate_check, request_peer_kind as _healthz_peer_kind
 from .paths import config_file, data_path, is_configured, load_config, load_file_config
 
 # Windows console encoding
@@ -295,7 +295,7 @@ def login():
         from .login_limit import locked as _login_locked, record_failure as _login_fail
         phone = _normalize_phone(request.form.get("phone", ""))
         password = (request.form.get("password") or "").strip()
-        ip = (request.headers.get("X-Forwarded-For") or request.remote_addr or "").split(",")[0].strip()
+        ip = _healthz_client_ip(request)
         if _login_locked(ip, phone):
             flash("تعداد تلاش بیش از حد است. کمی بعد دوباره تلاش کنید.", "err")
         elif not phone:
@@ -1375,6 +1375,9 @@ def _healthz_apply_rate_headers(resp, result) -> None:
         resp.headers["X-RateLimit-Key"] = key_fp
     if len(worker_fp) == 6 and all(c in "0123456789abcdef" for c in worker_fp):
         resp.headers["X-RateLimit-Worker"] = worker_fp
+    peer = getattr(result, "peer", "") or ""
+    if peer in ("public", "private"):
+        resp.headers["X-RateLimit-Peer"] = peer
     resp.headers["X-LiteSpeed-Cache-Control"] = "no-cache"
 
 
@@ -1392,7 +1395,7 @@ def healthz():
     from .runner import health_summary
 
     # شمارش قبل از کش بدنه؛ کش فقط health_summary را کم‌هزینه می‌کند.
-    result = _healthz_rate_check(_healthz_client_ip(request))
+    result = _healthz_rate_check(_healthz_client_ip(request), peer=_healthz_peer_kind(request))
     if not result.ok:
         resp = _relay_jsonify({"error": "rate limited"})
         resp.status_code = 429

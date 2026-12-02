@@ -27,33 +27,23 @@ def ip_is_public(value: str) -> bool:
 
 
 def public_client_ip(direct: str, forwarded: str = "", real_ip: str = "") -> str:
-    """Prefer the socket address. Read forwarding headers only behind a private hop.
+    """هویت کلاینت از همتای TCP اصلی. هدرها فقط از پروکسی مورد اعتماد خوانده می‌شوند.
 
-    An internet client cannot spoof the limit by sending X-Forwarded-For, because
-    that header is ignored when the TCP peer is already a public address. On
-    cPanel/Passenger the peer is often 127.0.0.1 and the real client is the
-    rightmost public address the proxy appended.
+    همتای عمومی همیشه خودش است؛ X-Forwarded-For / X-Real-IP فقط وقتی همتا
+    loopback/خصوصی و در VINOR_TRUSTED_PROXIES باشد. منطق در
+    app.utils.client_ip است تا همهٔ سقف‌ها یک تعریف داشته باشند.
     """
-    peer = (direct or "").strip()
-    if ip_is_public(peer):
-        return peer
-    parts = [part.strip() for part in (forwarded or "").split(",") if part.strip()]
-    for candidate in reversed(parts):
-        if ip_is_public(candidate):
-            return candidate
-    if ip_is_public(real_ip):
-        return real_ip.strip()
-    return peer or "unknown"
+    from app.utils.client_ip import resolve_client_ip
+
+    return resolve_client_ip(direct, forwarded, real_ip)
 
 
 def client_ip() -> str:
     if not has_request_context():
         return "unknown"
-    return public_client_ip(
-        request.remote_addr or "",
-        request.headers.get("X-Forwarded-For") or "",
-        request.headers.get("X-Real-IP") or "",
-    )
+    from app.utils.client_ip import client_ip_from_request
+
+    return client_ip_from_request(request)
 
 
 def client_user_agent() -> str:

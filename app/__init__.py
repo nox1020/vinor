@@ -335,7 +335,9 @@ def create_app() -> Flask:
     if trust_proxy:
         try:
             from werkzeug.middleware.proxy_fix import ProxyFix
-            app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+            # x_for=0: REMOTE_ADDR می‌ماند همتای واقعی. روی LiteSpeed+LSAPI همتا همان کلاینت است
+            # و هدر XFF را خود کلاینت می‌فرستد؛ هویت IP فقط از app.utils.client_ip می‌آید.
+            app.wsgi_app = ProxyFix(app.wsgi_app, x_for=0, x_proto=1, x_host=1)
         except Exception as e:
             app.logger.warning("ProxyFix not applied: %s", e)
 

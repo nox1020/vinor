@@ -237,7 +237,8 @@ def partners():
             if not isinstance(views, list):
                 views = []
 
-            visitor_ip = request.remote_addr or ''
+            from app.utils.client_ip import client_ip_from_request as _vinor_client_ip
+            visitor_ip = _vinor_client_ip(request) or ''
             now = datetime.utcnow()
             today_str = now.strftime('%Y-%m-%d')
 
