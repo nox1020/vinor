@@ -1047,6 +1047,21 @@ def create_app() -> Flask:
                 current_app.logger.debug("PASS (logged-in): %s", request.path)
             return
 
+        if request.url_rule is None and request.method in ("GET", "HEAD"):
+            # مسیر ناموجود: به‌جای 302 به داشبورد (soft-404 برای گوگل)، همان
+            # داشبورد با وضعیت 404 و noindex. متن صفحه عوض نمی‌شود.
+            try:
+                from flask import make_response as _mk
+
+                _resp = _mk(current_app.view_functions["express_partner.home"]())
+                if _resp.status_code == 200:
+                    _resp.status_code = 404
+                    _resp.headers["X-Robots-Tag"] = "noindex, nofollow"
+                    _resp.headers["Cache-Control"] = "no-store"
+                    return _resp
+            except Exception:
+                current_app.logger.exception("guest 404 render failed: %s", request.path)
+
         if debug:
             current_app.logger.debug("REDIRECT → dashboard (guest): %s", request.path)
         return redirect(url_for("express_partner.home"))

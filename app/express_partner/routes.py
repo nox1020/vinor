@@ -13510,6 +13510,25 @@ def land_detail(code: str):
     return _render_native_listing_page(code)
 
 
+def _listing_gone_response(msg: str = ""):
+    """آگهی ناموجود: همان داشبورد و همان پیام فلش، ولی با وضعیت 404/410.
+
+    قبلاً 302 به داشبورد بود و گوگل آن را soft-404 می‌دید. حالا نشانی آگهی
+    همان می‌ماند، بدنه همان داشبورد است (بدون متن تازه) و وضعیت HTTP درست است:
+    410 برای آگهی‌ای که بود و دیگر عمومی نیست، 404 برای کد ناشناس.
+    """
+    from .land_chat_detail import LAND_UNAVAILABLE_MESSAGE
+
+    status = 410 if msg == LAND_UNAVAILABLE_MESSAGE else 404
+    resp = make_response(home_page())
+    if resp.status_code != 200:
+        return resp
+    resp.status_code = status
+    resp.headers["X-Robots-Tag"] = "noindex, nofollow"
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
 def _render_native_listing_page(code: str, *, source_hint: str = ""):
     from .land_chat_detail import native_listing_detail_payload, track_land_view_async
 
@@ -13517,8 +13536,9 @@ def _render_native_listing_page(code: str, *, source_hint: str = ""):
     if not payload or not payload.get("ok"):
         from .land_chat_detail import land_unavailable_message
 
-        flash(land_unavailable_message(code), 'warning')
-        return redirect(url_for('express_partner.home'))
+        msg = land_unavailable_message(code)
+        flash(msg, 'warning')
+        return _listing_gone_response(msg)
     if payload.get("source") == "vinor" and not _is_prefetch_request():
         code_s = str(payload.get("code") or code).strip()
         track_land_view_async(code_s)

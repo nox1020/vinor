@@ -672,7 +672,6 @@ def build_sitemap_entries(app) -> List[Dict[str, str]]:
         ("main.privacy", {}),
         ("express_partner.home", {}),
         ("express_partner.cooperation_terms", {}),
-        ("express_partner.coop_levels", {}),
     ]
     with app.app_context():
         entries.append({"loc": SITE_ORIGIN + "/", "lastmod": _homepage_lastmod()})
@@ -681,7 +680,11 @@ def build_sitemap_entries(app) -> List[Dict[str, str]]:
                 loc = url_for(endpoint, _external=True, **kwargs)
             except Exception:
                 continue
-            entries.append({"loc": _production_loc(loc), "lastmod": today})
+            loc = _production_loc(loc)
+            # فقط صفحهٔ قابل ایندکس؛ صفحهٔ noindex در نقشه سیگنال متناقض است.
+            if should_noindex_path(urlparse(loc).path or "/"):
+                continue
+            entries.append({"loc": loc, "lastmod": today})
 
         try:
             from ..utils.storage import load_express_lands_cached
